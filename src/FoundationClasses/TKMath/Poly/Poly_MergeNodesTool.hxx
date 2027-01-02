@@ -14,6 +14,7 @@
 #ifndef _Poly_MergeNodesTool_HeaderFile
 #define _Poly_MergeNodesTool_HeaderFile
 
+#include <NCollection_BaseNodeMap.hxx>
 #include <NCollection_Map.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Standard_HashUtils.hxx>
@@ -213,7 +214,7 @@ private:
   //! Custom map class with key as Node + element normal and value as Node index.
   //! NCollection_DataMap is not used, as it requires Hasher to be defined as class template and not
   //! class field.
-  class MergedNodesMap : public NCollection_BaseMap
+  class MergedNodesMap : public NCollection_BaseNodeMap
   {
   public:
     typedef NCollection_Vec3<int64_t> CellVec3i;
@@ -291,6 +292,11 @@ private:
     {
       return hashCode(theKey.Pos, theKey.Norm, theUpper);
     }
+
+    //! Returns bucket of a map node for rehash in base class.
+    Standard_EXPORT static size_t bucketOfNode(const NCollection_ListNode* theNode,
+                                               const NCollection_BaseMap&  theMap,
+                                               const size_t                theNbBuckets);
 
     //! Compare two vectors with inversed tolerance.
     Standard_EXPORT bool vec3AreEqual(const NCollection_Vec3<float>& theKey1,

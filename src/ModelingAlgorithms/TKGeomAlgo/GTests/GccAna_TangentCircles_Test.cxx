@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <variant>
 
 // Arguments are built around a chosen circle, which must be returned exactly once.
 
@@ -161,22 +162,21 @@ double tangencyError(const Argument&       theArgument,
 
 //==================================================================================================
 
-//! Calls theFunction with argument in form expected by solvers.
-template <class Function>
-void withQualified(const Argument& theArgument, const bool isQualified, const Function& theFunction)
+//! Argument in one of forms expected by solvers.
+using Qualified = std::variant<gp_Pnt2d, GccEnt_QualifiedLin, GccEnt_QualifiedCirc>;
+
+//! Returns argument in form expected by solvers.
+Qualified qualified(const Argument& theArgument, const bool isQualified)
 {
   const GccEnt_Position aQualifier = isQualified ? theArgument.Position : GccEnt_unqualified;
   switch (theArgument.Type)
   {
     case 'C':
-      theFunction(GccEnt_QualifiedCirc(theArgument.Circle, aQualifier));
-      break;
+      return GccEnt_QualifiedCirc(theArgument.Circle, aQualifier);
     case 'L':
-      theFunction(GccEnt_QualifiedLin(theArgument.Line, aQualifier));
-      break;
+      return GccEnt_QualifiedLin(theArgument.Line, aQualifier);
     default:
-      theFunction(theArgument.Point);
-      break;
+      return theArgument.Point;
   }
 }
 
@@ -284,22 +284,22 @@ void checkThreeTangent(const std::string_view theTypes)
           anArguments[i] = makeArgument(theTypes[i], aChosen, aScale, anAngle, aSequence);
           anAngle += 0.6 + (2.0 * M_PI - 1.8) * aParts[i] / (aParts[0] + aParts[1] + aParts[2]);
         }
-        withQualified(anArguments[0], isQualified, [&](const auto& theFirst) {
-          withQualified(anArguments[1], isQualified, [&](const auto& theSecond) {
-            withQualified(anArguments[2], isQualified, [&](const auto& theThird) {
-              if constexpr (std::is_constructible_v<GccAna_Circ2d3Tan,
-                                                    decltype(theFirst),
-                                                    decltype(theSecond),
-                                                    decltype(theThird),
-                                                    double>)
-              {
-                const GccAna_Circ2d3Tan aSolver(theFirst, theSecond, theThird, THE_TOLERANCE);
-                checkSolutions<3>(aSolver, anArguments, isQualified, aChosen, aScale);
-                ++aNbSolved;
-              }
-            });
-          });
-        });
+        std::visit(
+          [&](const auto& theFirst, const auto& theSecond, const auto& theThird) {
+            if constexpr (std::is_constructible_v<GccAna_Circ2d3Tan,
+                                                  decltype(theFirst),
+                                                  decltype(theSecond),
+                                                  decltype(theThird),
+                                                  double>)
+            {
+              const GccAna_Circ2d3Tan aSolver(theFirst, theSecond, theThird, THE_TOLERANCE);
+              checkSolutions<3>(aSolver, anArguments, isQualified, aChosen, aScale);
+              ++aNbSolved;
+            }
+          },
+          qualified(anArguments[0], isQualified),
+          qualified(anArguments[1], isQualified),
+          qualified(anArguments[2], isQualified));
       }
     }
   }
@@ -333,8 +333,8 @@ void checkTwoTangentOn(const std::string_view theTypes)
       const double   anOnSize = aScale * aSequence.Next(1.0, 4.0);
       const gp_Dir2d aDirection(std::cos(aTangent), std::sin(aTangent));
 
-      withQualified(anArguments[0], false, [&](const auto& theFirst) {
-        withQualified(anArguments[1], false, [&](const auto& theSecond) {
+      std::visit(
+        [&](const auto& theFirst, const auto& theSecond) {
           if constexpr (std::is_constructible_v<GccAna_Circ2d2TanOn,
                                                 decltype(theFirst),
                                                 decltype(theSecond),
@@ -370,8 +370,9 @@ void checkTwoTangentOn(const std::string_view theTypes)
               checkSolutions<2>(aGeneral, anArguments, false, aChosen, aScale);
             }
           }
-        });
-      });
+        },
+        qualified(anArguments[0], false),
+        qualified(anArguments[1], false));
     }
   }
   EXPECT_EQ(aNbSolved, THE_NB_CASES * THE_SCALES.size());

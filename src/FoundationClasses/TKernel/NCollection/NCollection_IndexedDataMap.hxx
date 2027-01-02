@@ -30,25 +30,22 @@
 #include <type_traits>
 #include <utility>
 
-/**
- * Purpose:     An indexed map is used  to store keys and to  bind
- *              an index to them.  Each  new key stored in the map
- *              gets an index.  Index are  incremented as keys are
- *              stored in the map. A key can be found by the index
- *              and an index by the key.  No  key but the last can
- *              be  removed so the  indices   are in the range 1..
- *              Extent.  An Item is stored with each key.
- *
- *              This   class is   similar  to  IndexedMap     from
- *              NCollection  with the Item as  a new feature. Note
- *              the important difference on  the operator  ().  In
- *              the IndexedMap this operator returns  the Key.  In
- *              the IndexedDataMap this operator returns the Item.
- *
- *              See  the  class   Map   from NCollection   for   a
- *              discussion about the number of buckets.
- */
-
+//! An indexed map stores keys with an item and binds an index to each key.
+//! Indices are in range 1 .. Extent(). A new key gets index Extent() + 1.
+//! Key and item are found by index in constant time, index and item by key through hashing.
+//! Unlike NCollection_IndexedMap, operator() returns item, not key.
+//!
+//! Entries are kept in blocks addressed by index, see NCollection_BaseIndexedMap.
+//! References to keys and items stay valid when other entries are added.
+//! RemoveFromIndex(), RemoveKey() and Swap() move entries between indices.
+//! After them a reference to removed, last or swapped entry must not be used.
+//! Key and item types need move or copy constructor that does not throw.
+//! @code
+//!   NCollection_IndexedDataMap<int, double> aMap;
+//!   const int anIndex = aMap.Add(42, 0.5);             // 1
+//!   double&   anItem  = aMap.ChangeFromIndex(anIndex);
+//!   for (auto [aKey, aValue] : aMap.Items()) { ... }   // index order
+//! @endcode
 template <class TheKeyType, class TheItemType, class Hasher = NCollection_DefaultHasher<TheKeyType>>
 class NCollection_IndexedDataMap : public NCollection_BaseIndexedMap
 {
@@ -135,12 +132,22 @@ private:
     //! Index
     int& Index() noexcept { return myIndex; }
 
-    //! Static deleter to be passed to BaseList
-    static void delNode(NCollection_ListNode*                   theNode,
-                        occ::handle<NCollection_BaseAllocator>& theAl) noexcept
+    //! Key1
+    const TheKeyType& Key1() const noexcept { return myKey1; }
+
+    //! Builds node at thePlace from moved content of theSource and destroys theSource.
+    static IndexedDataMapNode* relocate(void*                 thePlace,
+                                        IndexedDataMapNode&   theSource,
+                                        const int             theIndex,
+                                        NCollection_ListNode* theNext)
     {
-      ((IndexedDataMapNode*)theNode)->~IndexedDataMapNode();
-      theAl->Free(theNode);
+      IndexedDataMapNode* aNode =
+        ::new (thePlace) IndexedDataMapNode(std::move(theSource.myKey1),
+                                            theIndex,
+                                            std::move(theSource.ChangeValue()),
+                                            theNext);
+      theSource.~IndexedDataMapNode();
+      return aNode;
     }
 
   private:
@@ -425,16 +432,15 @@ public:
     int anExt = theOther.Extent();
     if (anExt)
     {
-      ReSize(anExt - 1); // mySize is same after resize
+      ReSize(anExt);
       for (int anIndexIter = 1; anIndexIter <= anExt; ++anIndexIter)
       {
         const TheKeyType&   aKey1  = theOther.FindKey(anIndexIter);
         const TheItemType&  anItem = theOther.FindFromIndex(anIndexIter);
         const size_t        iK1    = hashCode(aKey1, NbBuckets());
-        IndexedDataMapNode* pNode =
-          new (this->myAllocator) IndexedDataMapNode(aKey1, anIndexIter, anItem, myData1[iK1]);
-        myData1[iK1]             = pNode;
-        myData2[anIndexIter - 1] = pNode;
+        IndexedDataMapNode* pNode  = ::new (this->template appendSlot<IndexedDataMapNode>())
+          IndexedDataMapNode(aKey1, anIndexIter, anItem, myData1[iK1]);
+        myData1[iK1] = pNode;
         increment();
       }
     }
@@ -462,39 +468,9 @@ public:
   //! @param[in] theN expected number of entries
   void Reserve(const size_t theN) { ReSize(theN); }
 
-  //! ReSize
-  void ReSize(const size_t N)
-  {
-    NCollection_ListNode** ppNewData1 = nullptr;
-    size_t                 newBuck;
-    const size_t           aRequestedBuckets = nextPrimeForMap(N);
-    if (aRequestedBuckets <= NbBuckets() && myData1 != nullptr)
-      return;
-    newBuck = !myData1 && aRequestedBuckets <= NbBuckets() ? NbBuckets() : aRequestedBuckets;
-    resizeIndexTable(newBuck);
-    if (beginResize(N, newBuck, ppNewData1))
-    {
-      if (myData1)
-      {
-        for (size_t aBucketIter = 0; aBucketIter < NbBuckets(); ++aBucketIter)
-        {
-          if (myData1[aBucketIter])
-          {
-            IndexedDataMapNode* p = (IndexedDataMapNode*)myData1[aBucketIter];
-            while (p)
-            {
-              const size_t        iK1 = hashCode(p->Key1(), newBuck);
-              IndexedDataMapNode* q   = (IndexedDataMapNode*)p->Next();
-              p->Next()               = ppNewData1[iK1];
-              ppNewData1[iK1]         = p;
-              p                       = q;
-            }
-          }
-        }
-      }
-      endResize(N, newBuck, ppNewData1);
-    }
-  }
+  //! Grows bucket table for given number of entries. Entries do not move.
+  //! @param[in] N expected number of entries
+  void ReSize(const size_t N) { this->rehashNodes(N, nodeTraits(), &bucketOfNode); }
 
   void ReSize(const int N)
   {
@@ -752,19 +728,10 @@ public:
     }
 
     // Find the node for the index I
-    aNode = (IndexedDataMapNode*)myData2[theIndex - 1];
+    aNode = this->template nodeAt<IndexedDataMapNode>(theIndex);
 
     // remove the old key
-    const size_t        iK = hashCode(aNode->Key1(), NbBuckets());
-    IndexedDataMapNode* q  = (IndexedDataMapNode*)myData1[iK];
-    if (q == aNode)
-      myData1[iK] = (IndexedDataMapNode*)aNode->Next();
-    else
-    {
-      while (q->Next() != aNode)
-        q = (IndexedDataMapNode*)q->Next();
-      q->Next() = aNode->Next();
-    }
+    *linkTo(aNode, hashCode(aNode->Key1(), NbBuckets())) = aNode->Next();
 
     // update the node
     aNode->Key1()        = theKey1;
@@ -781,6 +748,7 @@ public:
   }
 
   //! Swaps two elements with the given indices.
+  //! Entries move, so references to both entries then refer to other entry.
   void Swap(const size_t theIndex1, const size_t theIndex2)
   {
     Standard_OutOfRange_Raise_if(theIndex1 == 0 || theIndex1 > Size() || theIndex2 == 0
@@ -792,11 +760,7 @@ public:
       return;
     }
 
-    IndexedDataMapNode* aP1 = (IndexedDataMapNode*)myData2[theIndex1 - 1];
-    IndexedDataMapNode* aP2 = (IndexedDataMapNode*)myData2[theIndex2 - 1];
-    std::swap(aP1->Index(), aP2->Index());
-    myData2[theIndex2 - 1] = aP1;
-    myData2[theIndex1 - 1] = aP2;
+    this->swapNodes(theIndex1, theIndex2, nodeTraits(), &bucketOfNode);
   }
 
   void Swap(const int theIndex1, const int theIndex2)
@@ -812,38 +776,17 @@ public:
     const size_t aLastIndex = Size();
     Standard_OutOfRange_Raise_if(aLastIndex == 0, "NCollection_IndexedDataMap::RemoveLast");
 
-    // Find the node for the last index and remove it
-    IndexedDataMapNode* p   = (IndexedDataMapNode*)myData2[aLastIndex - 1];
-    myData2[aLastIndex - 1] = nullptr;
-
-    // remove the key
-    const size_t        iK1 = hashCode(p->Key1(), NbBuckets());
-    IndexedDataMapNode* q   = (IndexedDataMapNode*)myData1[iK1];
-    if (q == p)
-      myData1[iK1] = (IndexedDataMapNode*)p->Next();
-    else
-    {
-      while (q->Next() != p)
-        q = (IndexedDataMapNode*)q->Next();
-      q->Next() = p->Next();
-    }
-    p->~IndexedDataMapNode();
-    this->myAllocator->Free(p);
-    decrement();
+    this->removeNode(aLastIndex, nodeTraits(), &bucketOfNode);
   }
 
   //! Remove the key of the given index.
-  //! Caution! The index of the last key can be changed.
+  //! Caution! Last entry is moved to given index.
   void RemoveFromIndex(const size_t theIndex)
   {
     const size_t aLastInd = Size();
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > aLastInd,
                                  "NCollection_IndexedDataMap::Remove");
-    if (theIndex != aLastInd)
-    {
-      Swap(theIndex, aLastInd);
-    }
-    RemoveLast();
+    this->removeNode(theIndex, nodeTraits(), &bucketOfNode);
   }
 
   void RemoveFromIndex(const int theIndex)
@@ -854,13 +797,18 @@ public:
   }
 
   //! Remove the given key.
-  //! Caution! The index of the last key can be changed.
+  //! Caution! Last entry is moved to index of removed entry.
   void RemoveKey(const TheKeyType& theKey1)
   {
-    int anIndToRemove = FindIndex(theKey1);
-    if (anIndToRemove > 0)
+    IndexedDataMapNode* aNode;
+    size_t              aHash;
+    if (lookup(theKey1, aNode, aHash))
     {
-      RemoveFromIndex(static_cast<size_t>(anIndToRemove));
+      this->removeNode(aNode,
+                       static_cast<size_t>(aNode->Index()),
+                       aHash,
+                       nodeTraits(),
+                       &bucketOfNode);
     }
   }
 
@@ -869,7 +817,7 @@ public:
   {
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > Size(),
                                  "NCollection_IndexedDataMap::FindKey");
-    IndexedDataMapNode* aNode = (IndexedDataMapNode*)myData2[theIndex - 1];
+    IndexedDataMapNode* aNode = this->template nodeAt<IndexedDataMapNode>(theIndex);
     return aNode->Key1();
   }
 
@@ -885,7 +833,7 @@ public:
   {
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > Size(),
                                  "NCollection_IndexedDataMap::FindFromIndex");
-    IndexedDataMapNode* aNode = (IndexedDataMapNode*)myData2[theIndex - 1];
+    IndexedDataMapNode* aNode = this->template nodeAt<IndexedDataMapNode>(theIndex);
     return aNode->Value();
   }
 
@@ -906,7 +854,7 @@ public:
   {
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > Size(),
                                  "NCollection_IndexedDataMap::ChangeFromIndex");
-    IndexedDataMapNode* aNode = (IndexedDataMapNode*)myData2[theIndex - 1];
+    IndexedDataMapNode* aNode = this->template nodeAt<IndexedDataMapNode>(theIndex);
     return aNode->ChangeValue();
   }
 
@@ -993,8 +941,7 @@ public:
   //! buckets is not released and will be reused.
   void Clear(const bool doReleaseMemory = false)
   {
-    destroy(IndexedDataMapNode::delNode, doReleaseMemory);
-    clearIndexTable(doReleaseMemory);
+    this->clearNodes(doReleaseMemory, nodeTraits());
   }
 
   //! Clear data and reset allocator
@@ -1047,6 +994,61 @@ protected:
     return false; // Not found
   }
 
+  //! Returns bucket of a node.
+  static size_t bucketOfNode(const NCollection_ListNode* theNode,
+                             const NCollection_BaseMap&  theMap,
+                             const size_t                theNbBuckets)
+  {
+    return static_cast<const NCollection_IndexedDataMap&>(theMap).hashCode(
+      static_cast<const IndexedDataMapNode*>(theNode)->Key1(),
+      theNbBuckets);
+  }
+
+  //! Calls destructor of a node.
+  static void destroyNode(NCollection_ListNode* theNode)
+  {
+    static_cast<IndexedDataMapNode*>(theNode)->~IndexedDataMapNode();
+  }
+
+  //! Builds a node at thePlace from moved content of theSource and destroys theSource.
+  static void relocateNode(void*                 thePlace,
+                           NCollection_ListNode* theSource,
+                           const int             theIndex,
+                           NCollection_ListNode* theNext)
+  {
+    IndexedDataMapNode::relocate(thePlace,
+                                 *static_cast<IndexedDataMapNode*>(theSource),
+                                 theIndex,
+                                 theNext);
+  }
+
+  //! Exchanges content of two nodes. Index and chain link of each place stay.
+  static void swapNodeContent(NCollection_ListNode* theNode1, NCollection_ListNode* theNode2)
+  {
+    IndexedDataMapNode* const                 aNode1 = static_cast<IndexedDataMapNode*>(theNode1);
+    IndexedDataMapNode* const                 aNode2 = static_cast<IndexedDataMapNode*>(theNode2);
+    const int                                 anIdx1 = aNode1->Index();
+    const int                                 anIdx2 = aNode2->Index();
+    NCollection_ListNode*                     aNext1 = aNode1->Next();
+    NCollection_ListNode*                     aNext2 = aNode2->Next();
+    alignas(IndexedDataMapNode) unsigned char aBuffer[sizeof(IndexedDataMapNode)];
+    IndexedDataMapNode* aTemp = IndexedDataMapNode::relocate(aBuffer, *aNode1, 0, nullptr);
+    IndexedDataMapNode::relocate(aNode1, *aNode2, anIdx1, aNext1);
+    IndexedDataMapNode::relocate(aNode2, *aTemp, anIdx2, aNext2);
+  }
+
+  //! Returns node operations for storage code of base class.
+  static const IndexedNodeTraits& nodeTraits() noexcept
+  {
+    static constexpr IndexedNodeTraits THE_TRAITS = {
+      sizeof(IndexedDataMapNode),
+      blockLog(sizeof(IndexedDataMapNode)),
+      std::is_trivially_destructible<IndexedDataMapNode>::value ? nullptr : &destroyNode,
+      &relocateNode,
+      &swapNodeContent};
+    return THE_TRAITS;
+  }
+
   bool isEqual(const TheKeyType& theKey1, const TheKeyType& theKey2) const
   {
     return myHasher(theKey1, theKey2);
@@ -1068,7 +1070,7 @@ protected:
   {
     if (resizable())
     {
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     }
     IndexedDataMapNode* aNode;
     size_t              aHash;
@@ -1076,13 +1078,13 @@ protected:
     {
       return aNode->Index();
     }
-    const int aNewIndex    = Extent() + 1;
-    aNode                  = new (this->myAllocator) IndexedDataMapNode(std::forward<K>(theKey1),
-                                                       aNewIndex,
-                                                       std::forward<V>(theItem),
-                                                       myData1[aHash]);
-    myData1[aHash]         = aNode;
-    myData2[aNewIndex - 1] = aNode;
+    const int aNewIndex = Extent() + 1;
+    aNode               = ::new (this->template appendSlot<IndexedDataMapNode>())
+      IndexedDataMapNode(std::forward<K>(theKey1),
+                         aNewIndex,
+                         std::forward<V>(theItem),
+                         myData1[aHash]);
+    myData1[aHash] = aNode;
     increment();
     return aNewIndex;
   }
@@ -1101,7 +1103,7 @@ protected:
                    Args&&... theArgs) -> std::conditional_t<ReturnRef, TheItemType&, int>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     IndexedDataMapNode* aNode;
     size_t              aHash;
     if (lookup(theKey1, aNode, aHash))
@@ -1113,14 +1115,14 @@ protected:
       else
         return aNode->Index();
     }
-    const int aNewIndex    = Extent() + 1;
-    aNode                  = new (this->myAllocator) IndexedDataMapNode(std::forward<K>(theKey1),
-                                                       aNewIndex,
-                                                       std::in_place,
-                                                       myData1[aHash],
-                                                       std::forward<Args>(theArgs)...);
-    myData1[aHash]         = aNode;
-    myData2[aNewIndex - 1] = aNode;
+    const int aNewIndex = Extent() + 1;
+    aNode               = ::new (this->template appendSlot<IndexedDataMapNode>())
+      IndexedDataMapNode(std::forward<K>(theKey1),
+                         aNewIndex,
+                         std::in_place,
+                         myData1[aHash],
+                         std::forward<Args>(theArgs)...);
+    myData1[aHash] = aNode;
     increment();
     if constexpr (ReturnRef)
       return aNode->ChangeValue();
@@ -1139,7 +1141,7 @@ protected:
     -> std::conditional_t<ReturnRef, TheItemType&, bool>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     IndexedDataMapNode* aNode;
     size_t              aHash;
     if (lookup(theKey1, aNode, aHash))
@@ -1151,13 +1153,13 @@ protected:
       else
         return false;
     }
-    const int aNewIndex    = Extent() + 1;
-    aNode                  = new (this->myAllocator) IndexedDataMapNode(std::forward<K>(theKey1),
-                                                       aNewIndex,
-                                                       std::forward<V>(theItem),
-                                                       myData1[aHash]);
-    myData1[aHash]         = aNode;
-    myData2[aNewIndex - 1] = aNode;
+    const int aNewIndex = Extent() + 1;
+    aNode               = ::new (this->template appendSlot<IndexedDataMapNode>())
+      IndexedDataMapNode(std::forward<K>(theKey1),
+                         aNewIndex,
+                         std::forward<V>(theItem),
+                         myData1[aHash]);
+    myData1[aHash] = aNode;
     increment();
     if constexpr (ReturnRef)
       return aNode->ChangeValue();

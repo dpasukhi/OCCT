@@ -15,15 +15,16 @@
 #ifndef NCollection_BaseDoubleMap_HeaderFile
 #define NCollection_BaseDoubleMap_HeaderFile
 
-#include <NCollection_BaseMap.hxx>
+#include <NCollection_BaseNodeMap.hxx>
 
-//! Non-template storage base for maps indexed by two independent hash tables.
-class NCollection_BaseDoubleMap : public NCollection_BaseMap
+//! Storage base of NCollection_DoubleMap. Each node is linked into two bucket tables,
+//! one per key. Both tables are halves of one allocation.
+class NCollection_BaseDoubleMap : public NCollection_BaseNodeMap
 {
 protected:
   NCollection_BaseDoubleMap(const size_t                                  theNbBuckets,
                             const occ::handle<NCollection_BaseAllocator>& theAllocator)
-      : NCollection_BaseMap(theNbBuckets, theAllocator)
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator)
   {
   }
 
@@ -41,14 +42,16 @@ protected:
                                  NCollection_ListNode** theData1,
                                  NCollection_ListNode** theData2) noexcept;
 
-  //! Destroy nodes and optionally release both bucket tables.
-  Standard_EXPORT void destroy(NCollection_DelMapNode fDel, const bool theReleaseMemory = true);
+  //! Destroys all nodes and sets size to zero.
+  //! @param[in] theReleaseMemory if false, both bucket tables are kept
+  //! @param[in] theDestroy       destructor of a node, null if nodes need none
+  Standard_EXPORT void clearNodes(const bool theReleaseMemory, const NodeDestructor theDestroy);
 
   //! Exchange both bucket tables and common map state.
   Standard_EXPORT void exchangeDoubleMapsData(NCollection_BaseDoubleMap& theOther) noexcept;
 
 protected:
-  NCollection_ListNode** myData2 = nullptr;
+  NCollection_ListNode** myData2 = nullptr; //!< Second table, half of first allocation
 };
 
 #endif // NCollection_BaseDoubleMap_HeaderFile

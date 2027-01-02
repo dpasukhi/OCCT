@@ -57,13 +57,6 @@ public:
   //! Key.
   const Poly_MergeNodesTool::Vec3AndNormal& Key() const { return myKey; }
 
-  //! Static deleter to be passed to BaseMap
-  static void delNode(NCollection_ListNode* theNode, occ::handle<NCollection_BaseAllocator>& theAl)
-  {
-    ((DataMapNode*)theNode)->~DataMapNode();
-    theAl->Free(theNode);
-  }
-
 private:
   Poly_MergeNodesTool::Vec3AndNormal myKey;
 };
@@ -71,7 +64,7 @@ private:
 //=================================================================================================
 
 Poly_MergeNodesTool::MergedNodesMap::MergedNodesMap(const int theNbBuckets)
-    : NCollection_BaseMap(theNbBuckets, true, new NCollection_IncAllocator()),
+    : NCollection_BaseNodeMap(theNbBuckets, new NCollection_IncAllocator()),
       myTolerance(0.0f),
       myInvTol(0.0f),
       myAngle(1.0f),
@@ -192,7 +185,7 @@ inline bool Poly_MergeNodesTool::MergedNodesMap::Bind(int&                      
 {
   if (resizable())
   {
-    ReSize(Extent());
+    ReSize(Extent() + 1);
   }
 
   DataMapNode** aData = (DataMapNode**)myData1;
@@ -232,36 +225,28 @@ inline bool Poly_MergeNodesTool::MergedNodesMap::Bind(int&                      
       }
     }
   }
-  aData[aHash] = new (this->myAllocator) DataMapNode(thePos, theNorm, theIndex, aData[aHash]);
+  aData[aHash] =
+    ::new (allocateNode(sizeof(DataMapNode))) DataMapNode(thePos, theNorm, theIndex, aData[aHash]);
   increment();
   return true;
 }
 
 //=================================================================================================
 
+size_t Poly_MergeNodesTool::MergedNodesMap::bucketOfNode(const NCollection_ListNode* theNode,
+                                                         const NCollection_BaseMap&  theMap,
+                                                         const size_t                theNbBuckets)
+{
+  return static_cast<const MergedNodesMap&>(theMap).hashCode(
+    static_cast<const DataMapNode*>(theNode)->Key(),
+    theNbBuckets);
+}
+
+//=================================================================================================
+
 inline void Poly_MergeNodesTool::MergedNodesMap::ReSize(const int theSize)
 {
-  NCollection_ListNode** aNewData   = nullptr;
-  NCollection_ListNode** aDummy     = nullptr;
-  size_t                 aNbNewBuck = 0;
-  if (beginResize(static_cast<size_t>(theSize < 0 ? 0 : theSize), aNbNewBuck, aNewData, aDummy))
-  {
-    if (DataMapNode** anOldData = (DataMapNode**)myData1)
-    {
-      for (size_t anOldBuckIter = 0; anOldBuckIter < NbBuckets(); ++anOldBuckIter)
-      {
-        for (DataMapNode* anOldNodeIter = anOldData[anOldBuckIter]; anOldNodeIter != nullptr;)
-        {
-          const size_t aNewHash  = hashCode(anOldNodeIter->Key(), aNbNewBuck);
-          DataMapNode* aNextNode = (DataMapNode*)anOldNodeIter->Next();
-          anOldNodeIter->Next()  = aNewData[aNewHash];
-          aNewData[aNewHash]     = anOldNodeIter;
-          anOldNodeIter          = aNextNode;
-        }
-      }
-    }
-    endResize(static_cast<size_t>(theSize < 0 ? 0 : theSize), aNbNewBuck, aNewData, aDummy);
-  }
+  rehashNodes(static_cast<size_t>(theSize < 0 ? 0 : theSize), &bucketOfNode);
 }
 
 //=================================================================================================

@@ -32,18 +32,17 @@
   #include <intrin.h>
 #endif
 
-typedef void (*NCollection_DelMapNode)(NCollection_ListNode*,
-                                       occ::handle<NCollection_BaseAllocator>& theAl);
-
-/**
- * Purpose:     This is a base class for all Maps:
- *                Map
- *                DataMap
- *                IndexedMap
- *                IndexedDataMap
- *              Provides utilitites for managing the buckets.
- */
-
+//! Common non-template part of hash maps with bucket chains. These are NCollection_Map,
+//! NCollection_DataMap, NCollection_DoubleMap, NCollection_OrderedMap,
+//! NCollection_OrderedDataMap, NCollection_IndexedMap and NCollection_IndexedDataMap.
+//!
+//! It holds allocator, bucket table pointer, number of buckets and number of entries,
+//! and gives bucket number of a hash code. It does not own memory. Storage bases
+//! NCollection_BaseNodeMap and NCollection_BaseIndexedMap allocate and release
+//! bucket table and nodes.
+//!
+//! Bucket table grows to a power of two, 8 at least, and is never smaller than
+//! number of entries. Class is not polymorphic.
 class NCollection_BaseMap
 {
 public:
@@ -625,8 +624,6 @@ protected:
     return static_cast<size_t>(theNbBuckets);
   }
 
-  static size_t NbBucketsFromInt(const int theNbBuckets) { return nbBucketsFromInt(theNbBuckets); }
-
   //! Constructor
   NCollection_BaseMap(const size_t                                  theNbBuckets,
                       const occ::handle<NCollection_BaseAllocator>& theAllocator)
@@ -635,14 +632,6 @@ protected:
         myData1(nullptr),
         myNbBuckets(theNbBuckets),
         mySize(0)
-  {
-  }
-
-  //! Legacy constructor retained for source compatibility with custom maps.
-  NCollection_BaseMap(const size_t theNbBuckets,
-                      const bool,
-                      const occ::handle<NCollection_BaseAllocator>& theAllocator)
-      : NCollection_BaseMap(theNbBuckets, theAllocator)
   {
   }
 
@@ -658,118 +647,54 @@ protected:
     theOther.myNbBuckets = 0;
   }
 
-  //! Destructor.
-  //!
-  //! Bucket storage is owned by the base itself.  Concrete map destructors
-  //! normally release it through Clear(true), while direct users of the base
-  //! (for example custom maps with allocator-owned nodes) still need the raw
-  //! bucket table to be reclaimed here.
-  virtual ~NCollection_BaseMap() { Standard::Free(myData1); }
+  //! Destructor. Storage base releases bucket table.
+  ~NCollection_BaseMap() = default;
 
-  //! beginResize
-  Standard_EXPORT bool beginResize(const size_t            theExtent,
-                                   size_t&                 theNewBuckets,
-                                   NCollection_ListNode**& data1) const;
+  //! Returns number of buckets for given number of entries, a power of two, 8 at least.
+  Standard_EXPORT static size_t bucketCountFor(const size_t theExtent) noexcept;
 
-  //! Legacy two-table resize entry point. The second table is obsolete for
-  //! the current base-map storage and is returned as null.
-  bool beginResize(const size_t            theExtent,
-                   size_t&                 theNewBuckets,
-                   NCollection_ListNode**& data1,
-                   NCollection_ListNode**& data2) const
+  //! Returns number of buckets to switch to for theExtent entries.
+  //! @return new number of buckets, or 0 if allocated table is large enough
+  Standard_EXPORT size_t growthTarget(const size_t theExtent) const noexcept;
+
+  //! Returns bucket of node key for given number of buckets.
+  //! Node class derives from NCollection_ListNode without other bases before it.
+  using NodeBucket = size_t (*)(const NCollection_ListNode* theNode,
+                                const NCollection_BaseMap&  theMap,
+                                const size_t                theNbBuckets);
+
+  //! Calls destructor of node.
+  using NodeDestructor = void (*)(NCollection_ListNode* theNode);
+
+  //! Maps a hash code to a 0-based bucket index in [0, theNbBuckets - 1].
+  //! theNbBuckets must be a power of two. Index uses 32 bits of hash code,
+  //! so a larger table only gets longer chains.
+  static size_t bucketIndex(const size_t theHash, const size_t theNbBuckets) noexcept
   {
-    data2 = nullptr;
-    return beginResize(theExtent, theNewBuckets, data1);
-  }
-
-  bool BeginResize(const size_t            theExtent,
-                   size_t&                 theNewBuckets,
-                   NCollection_ListNode**& theData1,
-                   NCollection_ListNode**& theData2) const
-  {
-    return beginResize(theExtent, theNewBuckets, theData1, theData2);
-  }
-
-  //! endResize
-  Standard_EXPORT void endResize(const size_t           theExtent,
-                                 const size_t           theNewBuckets,
-                                 NCollection_ListNode** data1) noexcept;
-
-  //! Legacy two-table resize entry point.
-  void endResize(const size_t           theExtent,
-                 const size_t           theNewBuckets,
-                 NCollection_ListNode** data1,
-                 NCollection_ListNode** data2) noexcept
-  {
-    (void)data2;
-    endResize(theExtent, theNewBuckets, data1);
-  }
-
-  void EndResize(const size_t           theExtent,
-                 const size_t           theNewBuckets,
-                 NCollection_ListNode** theData1,
-                 NCollection_ListNode** theData2) noexcept
-  {
-    endResize(theExtent, theNewBuckets, theData1, theData2);
-  }
-
-  //! Maps a hash code to a 0-based bucket index in [0, theUpperBound - 1] without hardware
-  //! division.
-  static size_t bucketIndex(const size_t theHash, const size_t theUpperBound) noexcept
-  {
+    // Upper half of product has bits of whole hash code.
     if constexpr (sizeof(size_t) == 8)
     {
       const uint64_t aMixed =
         (static_cast<uint64_t>(theHash) ^ (static_cast<uint64_t>(theHash) >> 32))
         * UINT64_C(0x9e3779b97f4a7c15);
-#if defined(__SIZEOF_INT128__)
-      return static_cast<size_t>(
-        (static_cast<unsigned __int128>(aMixed) * static_cast<uint64_t>(theUpperBound)) >> 64);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-      return static_cast<size_t>(__umulh(aMixed, static_cast<uint64_t>(theUpperBound)));
-#else
-      return static_cast<size_t>(aMixed % static_cast<uint64_t>(theUpperBound));
-#endif
+      return static_cast<size_t>(aMixed >> 32) & (theNbBuckets - 1);
     }
     else
     {
       const uint32_t aHash32 = static_cast<uint32_t>(theHash);
       const uint32_t aMixed  = (aHash32 ^ (aHash32 >> 16)) * UINT32_C(0x9e3779b9);
-      return static_cast<size_t>(
-        (static_cast<uint64_t>(aMixed) * static_cast<uint32_t>(theUpperBound)) >> 32);
+      return static_cast<size_t>(aMixed ^ (aMixed >> 15)) & (theNbBuckets - 1);
     }
   }
 
-  //! resizable
-  bool resizable() const noexcept { return myData1 == nullptr || (mySize > myNbBuckets); }
-
-  bool Resizable() const noexcept { return resizable(); }
+  //! Returns true if bucket table must grow before next insertion.
+  bool resizable() const noexcept { return myData1 == nullptr || mySize >= myNbBuckets; }
 
   //! increment
   size_t increment() noexcept { return ++mySize; }
 
-  size_t Increment() noexcept { return increment(); }
-
   //! decrement
   size_t decrement() noexcept { return --mySize; }
-
-  size_t Decrement() noexcept { return decrement(); }
-
-  //! destroy
-  Standard_EXPORT void destroy(NCollection_DelMapNode fDel, bool doReleaseMemory = true);
-
-  void Destroy(NCollection_DelMapNode fDel, bool doReleaseMemory = true)
-  {
-    destroy(fDel, doReleaseMemory);
-  }
-
-  //! nextPrimeForMap
-  Standard_EXPORT size_t nextPrimeForMap(const size_t N) const noexcept;
-
-  size_t NextPrimeForMap(const size_t theExtent) const noexcept
-  {
-    return nextPrimeForMap(theExtent);
-  }
 
   //! Exchange content of two maps without data copying
   void exchangeMapsData(NCollection_BaseMap& theOther) noexcept
@@ -779,8 +704,6 @@ protected:
     std::swap(myNbBuckets, theOther.myNbBuckets);
     std::swap(mySize, theOther.mySize);
   }
-
-  void ExchangeMapsData(NCollection_BaseMap& theOther) noexcept { exchangeMapsData(theOther); }
 
   //! Move operator
   NCollection_BaseMap& operator=(NCollection_BaseMap&&) noexcept = delete;

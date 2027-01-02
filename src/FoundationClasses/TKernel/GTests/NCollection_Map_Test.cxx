@@ -11,6 +11,7 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include <NCollection_IncAllocator.hxx>
 #include <NCollection_Map.hxx>
 #include <NCollection_MapAlgo.hxx>
 #include <Standard_Integer.hxx>
@@ -521,4 +522,52 @@ TEST(NCollection_MapTest, IteratorEquality)
   auto anIt3 = aMap.begin();
   ++anIt3;
   EXPECT_EQ(anIt2, anIt3);
+}
+
+TEST(NCollection_MapTest, Add_ManyKeys_BucketsFollowSize)
+{
+  NCollection_Map<int> aMap;
+  for (int i = 0; i < 1000; ++i)
+  {
+    aMap.Add(i);
+    ASSERT_GE(aMap.NbBuckets(), aMap.Extent());
+  }
+  EXPECT_LE(aMap.NbBuckets(), 2 * aMap.Extent() + 8);
+}
+
+TEST(NCollection_MapTest, Clear_BeforeAllocatorReset_KeepsNoAllocatorMemory)
+{
+  occ::handle<NCollection_IncAllocator> anAlloc = new NCollection_IncAllocator();
+  NCollection_Map<int>                  aMap1(1, anAlloc);
+  NCollection_Map<int>                  aMap2(1, anAlloc);
+  for (int aPass = 0; aPass < 3; ++aPass)
+  {
+    // Removed nodes are kept by a map for reuse until Clear().
+    for (int i = 1; i <= 100; ++i)
+    {
+      aMap1.Remove(i);
+    }
+    aMap1.Clear();
+    aMap2.Clear();
+    anAlloc->Reset(false);
+    const int aNb2 = 500 * (aPass + 1);
+    for (int i = 1; i <= aNb2; ++i)
+    {
+      aMap2.Add(1000 + i);
+    }
+    for (int i = 1; i <= 500; ++i)
+    {
+      aMap1.Add(i);
+    }
+    ASSERT_EQ(aMap1.Extent(), 500);
+    ASSERT_EQ(aMap2.Extent(), aNb2);
+    for (int i = 1; i <= 500; ++i)
+    {
+      ASSERT_TRUE(aMap1.Contains(i));
+    }
+    for (int i = 1; i <= aNb2; ++i)
+    {
+      ASSERT_TRUE(aMap2.Contains(1000 + i));
+    }
+  }
 }

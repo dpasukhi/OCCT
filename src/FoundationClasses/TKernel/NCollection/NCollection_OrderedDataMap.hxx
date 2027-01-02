@@ -14,7 +14,7 @@
 #ifndef NCollection_OrderedDataMap_HeaderFile
 #define NCollection_OrderedDataMap_HeaderFile
 
-#include <NCollection_BaseMap.hxx>
+#include <NCollection_BaseNodeMap.hxx>
 #include <NCollection_DefaultHasher.hxx>
 #include <NCollection_ItemsView.hxx>
 #include <NCollection_TListNode.hxx>
@@ -65,7 +65,7 @@
 //! @tparam TheItemType Type of values
 //! @tparam Hasher      Hash and equality functor (default: NCollection_DefaultHasher)
 template <class TheKeyType, class TheItemType, class Hasher = NCollection_DefaultHasher<TheKeyType>>
-class NCollection_OrderedDataMap : public NCollection_BaseMap
+class NCollection_OrderedDataMap : public NCollection_BaseNodeMap
 {
 public:
   //! STL-compliant typedef for key type
@@ -149,14 +149,6 @@ public:
     OrderedDataMapNode* OrderNext() noexcept { return myOrderNext; }
 
     const OrderedDataMapNode* OrderNext() const noexcept { return myOrderNext; }
-
-    //! Static deleter to be passed to BaseMap
-    static void delNode(NCollection_ListNode*                   theNode,
-                        occ::handle<NCollection_BaseAllocator>& theAl) noexcept
-    {
-      ((OrderedDataMapNode*)theNode)->~OrderedDataMapNode();
-      theAl->Free(theNode);
-    }
 
     OrderedDataMapNode* myOrderPrev; //!< Previous node in insertion order
     OrderedDataMapNode* myOrderNext; //!< Next node in insertion order
@@ -314,7 +306,7 @@ public:
 
   //! Empty Constructor.
   NCollection_OrderedDataMap()
-      : NCollection_BaseMap(1, occ::handle<NCollection_BaseAllocator>()),
+      : NCollection_BaseNodeMap(1, occ::handle<NCollection_BaseAllocator>()),
         myFirst(nullptr),
         myLast(nullptr)
   {
@@ -324,7 +316,7 @@ public:
   explicit NCollection_OrderedDataMap(
     const size_t                                  theNbBuckets,
     const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator),
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator),
         myFirst(nullptr),
         myLast(nullptr)
   {
@@ -347,7 +339,7 @@ public:
     const Hasher&                                 theHasher,
     const size_t                                  theNbBuckets = 1,
     const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator),
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator),
         myHasher(theHasher),
         myFirst(nullptr),
         myLast(nullptr)
@@ -373,7 +365,7 @@ public:
     Hasher&&                                      theHasher,
     const size_t                                  theNbBuckets = 1,
     const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator),
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator),
         myHasher(std::move(theHasher)),
         myFirst(nullptr),
         myLast(nullptr)
@@ -393,7 +385,7 @@ public:
 
   //! Copy constructor
   NCollection_OrderedDataMap(const NCollection_OrderedDataMap& theOther)
-      : NCollection_BaseMap(theOther.NbBuckets(), theOther.myAllocator),
+      : NCollection_BaseNodeMap(theOther.NbBuckets(), theOther.myAllocator),
         myHasher(theOther.myHasher),
         myFirst(nullptr),
         myLast(nullptr)
@@ -401,7 +393,7 @@ public:
     const int anExt = theOther.Extent();
     if (anExt <= 0)
       return;
-    ReSize(anExt - 1);
+    ReSize(anExt);
     for (const_iterator anIter(theOther); anIter != theOther.cend(); ++anIter)
       Bind(anIter.Key(), *anIter);
   }
@@ -409,7 +401,7 @@ public:
   //! Move constructor
   NCollection_OrderedDataMap(NCollection_OrderedDataMap&& theOther) noexcept(
     std::is_nothrow_move_constructible<Hasher>::value)
-      : NCollection_BaseMap(theOther.NbBuckets(), theOther.myAllocator),
+      : NCollection_BaseNodeMap(theOther.NbBuckets(), theOther.myAllocator),
         myHasher(std::move(theOther.myHasher)),
         myFirst(nullptr),
         myLast(nullptr)
@@ -444,7 +436,7 @@ public:
     int anExt = theOther.Extent();
     if (anExt)
     {
-      ReSize(anExt - 1);
+      ReSize(anExt);
       const_iterator anIter(theOther);
       for (; anIter != theOther.cend(); ++anIter)
         Bind(anIter.Key(), *anIter);
@@ -475,36 +467,9 @@ public:
   //! @param[in] theN expected number of entries
   void Reserve(const size_t theN) { ReSize(theN); }
 
-  //! ReSize
-  void ReSize(const size_t N)
-  {
-    NCollection_ListNode** newdata = nullptr;
-    size_t                 newBuck;
-    if (beginResize(N, newBuck, newdata))
-    {
-      if (myData1)
-      {
-        OrderedDataMapNode** olddata = (OrderedDataMapNode**)myData1;
-        OrderedDataMapNode * p, *q;
-        for (size_t i = 0; i < NbBuckets(); ++i)
-        {
-          if (olddata[i])
-          {
-            p = olddata[i];
-            while (p)
-            {
-              const size_t k = hashCode(p->Key(), newBuck);
-              q              = (OrderedDataMapNode*)p->Next();
-              p->Next()      = newdata[k];
-              newdata[k]     = p;
-              p              = q;
-            }
-          }
-        }
-      }
-      endResize(N, newBuck, newdata);
-    }
-  }
+  //! Grows bucket table for given number of entries. Entries do not move.
+  //! @param[in] N expected number of entries
+  void ReSize(const size_t N) { this->rehashNodes(N, &bucketOfNode); }
 
   void ReSize(const int N)
   {
@@ -718,7 +683,7 @@ public:
           data[k] = (OrderedDataMapNode*)p->Next();
         unlinkFromList(p);
         p->~OrderedDataMapNode();
-        this->myAllocator->Free(p);
+        this->freeNode(p);
         return true;
       }
       q = p;
@@ -787,7 +752,7 @@ public:
   //! buckets is not released and will be reused.
   void Clear(const bool doReleaseMemory = false)
   {
-    destroy(OrderedDataMapNode::delNode, doReleaseMemory);
+    this->clearNodes(doReleaseMemory, nodeDestructor());
     myFirst = nullptr;
     myLast  = nullptr;
   }
@@ -901,6 +866,28 @@ protected:
     return myHasher(theKey1, theKey2);
   }
 
+  //! Returns bucket of a node.
+  static size_t bucketOfNode(const NCollection_ListNode* theNode,
+                             const NCollection_BaseMap&  theMap,
+                             const size_t                theNbBuckets)
+  {
+    return static_cast<const NCollection_OrderedDataMap&>(theMap).hashCode(
+      static_cast<const OrderedDataMapNode*>(theNode)->Key(),
+      theNbBuckets);
+  }
+
+  //! Calls destructor of a node.
+  static void destroyNode(NCollection_ListNode* theNode)
+  {
+    static_cast<OrderedDataMapNode*>(theNode)->~OrderedDataMapNode();
+  }
+
+  //! Returns destructor of a node, null if nodes need none.
+  static constexpr NodeDestructor nodeDestructor() noexcept
+  {
+    return std::is_trivially_destructible<OrderedDataMapNode>::value ? nullptr : &destroyNode;
+  }
+
   size_t hashCode(const TheKeyType& theKey, const size_t theUpperBound) const
   {
     return bucketIndex(myHasher(theKey), theUpperBound);
@@ -959,7 +946,7 @@ protected:
                    Args&&... theArgs) -> std::conditional_t<ReturnRef, TheItemType&, bool>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     size_t              aHash;
     OrderedDataMapNode* aNode;
     if (lookup(theKey, aNode, aHash))
@@ -974,10 +961,11 @@ protected:
         return false;
     }
     OrderedDataMapNode** data = (OrderedDataMapNode**)myData1;
-    data[aHash]               = new (this->myAllocator) OrderedDataMapNode(std::forward<K>(theKey),
-                                                             std::in_place,
-                                                             data[aHash],
-                                                             std::forward<Args>(theArgs)...);
+    data[aHash]               = ::new (this->allocateNode(sizeof(OrderedDataMapNode)))
+      OrderedDataMapNode(std::forward<K>(theKey),
+                         std::in_place,
+                         data[aHash],
+                         std::forward<Args>(theArgs)...);
     appendToList(data[aHash]);
     increment();
     if constexpr (ReturnRef)

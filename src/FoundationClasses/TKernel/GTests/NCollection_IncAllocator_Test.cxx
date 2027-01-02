@@ -285,14 +285,14 @@ TEST(NCollection_IncAllocatorTest, Reset_RetainedBlocks_ReuseAlignedStorage)
       anAllocator->SetThreadSafe(aThreadSafe);
       anAllocator->Reset(false);
       char* aPointer = static_cast<char*>(anAllocator->Allocate(1));
-      EXPECT_EQ(aPointer, aBlocks.Last().Pointer);
+      EXPECT_EQ(aPointer, aBlocks.First().Pointer);
       EXPECT_EQ(reinterpret_cast<uintptr_t>(aPointer) % THE_ALIGNMENT, size_t(0));
-      // Check all retained blocks through the slow path after a partial fast allocation.
+      // Retained blocks are taken again in order of their first use.
       anAllocator->Reset(false);
       anAllocator->SetThreadSafe(false);
       for (size_t anIndex = 0; anIndex < aBlocks.Size(); ++anIndex)
       {
-        EXPECT_EQ(anAllocator->Allocate(aFullSize), aBlocks[aBlocks.Size() - 1 - anIndex].Pointer);
+        EXPECT_EQ(anAllocator->Allocate(aFullSize), aBlocks[anIndex].Pointer);
       }
     }
     anAllocator->SetThreadSafe(aThreadSafe);
@@ -322,5 +322,59 @@ TEST(NCollection_IncAllocatorTest, UnrepresentableAllocationDoesNotConsumeStorag
     ASSERT_NE(aNext, nullptr);
     EXPECT_EQ(aNext, aFirst + THE_ALIGNMENT);
     EXPECT_NO_THROW(anAllocator->Allocate(2 * NCollection_IncAllocator::THE_DEFAULT_BLOCK_SIZE));
+  }
+}
+
+//==================================================================================================
+
+TEST(NCollection_IncAllocatorTest, Reset_SameRequestsAgain_ReturnSameStorage)
+{
+  const std::array<size_t, 8> aSizes = {24, 40, 3000, 16, 70000, 32, 2016, 500};
+  for (const bool aThreadSafe : std::array<bool, 2>{false, true})
+  {
+    occ::handle<NCollection_IncAllocator> anAllocator = new NCollection_IncAllocator();
+    anAllocator->SetThreadSafe(aThreadSafe);
+    NCollection_LinearVector<void*> aPointers;
+    for (size_t anIndex = 0; anIndex < 4000; ++anIndex)
+    {
+      aPointers.Append(anAllocator->Allocate(aSizes[anIndex % aSizes.size()]));
+    }
+    for (size_t aRound = 0; aRound < 3; ++aRound)
+    {
+      anAllocator->Reset(false);
+      size_t aNbSame = 0;
+      for (size_t anIndex = 0; anIndex < aPointers.Size(); ++anIndex)
+      {
+        aNbSame += anAllocator->Allocate(aSizes[anIndex % aSizes.size()]) == aPointers[anIndex];
+      }
+      EXPECT_EQ(aNbSame, aPointers.Size());
+    }
+  }
+}
+
+//==================================================================================================
+
+TEST(NCollection_IncAllocatorTest, Allocate_RequestAboveBlockSize_KeepsCurrentBlock)
+{
+  occ::handle<NCollection_IncAllocator> anAllocator = new NCollection_IncAllocator(4096);
+  char* aFirst = static_cast<char*>(anAllocator->Allocate(THE_ALIGNMENT));
+  ASSERT_NE(aFirst, nullptr);
+  ASSERT_NE(anAllocator->Allocate(100000), nullptr);
+  EXPECT_EQ(anAllocator->Allocate(THE_ALIGNMENT), aFirst + THE_ALIGNMENT);
+}
+
+//==================================================================================================
+
+TEST(NCollection_IncAllocatorTest, Reset_ReleaseMemory_KeepsRequestedBlockSize)
+{
+  constexpr size_t                      aBlockSize  = 64 * 1024;
+  occ::handle<NCollection_IncAllocator> anAllocator = new NCollection_IncAllocator(aBlockSize);
+  for (size_t aRound = 0; aRound < 2; ++aRound)
+  {
+    char* aFirst = static_cast<char*>(anAllocator->Allocate(THE_ALIGNMENT));
+    ASSERT_NE(aFirst, nullptr);
+    // Both requests fit into one block of requested size.
+    EXPECT_EQ(anAllocator->Allocate(aBlockSize - THE_ALIGNMENT), aFirst + THE_ALIGNMENT);
+    anAllocator->Reset(true);
   }
 }

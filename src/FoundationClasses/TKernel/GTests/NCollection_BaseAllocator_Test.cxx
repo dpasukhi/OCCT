@@ -12,7 +12,14 @@
 // commercial license or contractual agreement.
 
 #include <NCollection_BaseAllocator.hxx>
+#include <NCollection_DataMap.hxx>
+#include <NCollection_DoubleMap.hxx>
 #include <NCollection_DynamicArray.hxx>
+#include <NCollection_IncAllocator.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <NCollection_Map.hxx>
+#include <NCollection_OrderedMap.hxx>
 
 #include <gtest/gtest.h>
 
@@ -218,4 +225,164 @@ TEST(NCollection_BaseAllocatorTest, BigAllocation)
 
   // Free the allocated memory
   anAlloc->Free(pLarge);
+}
+
+namespace
+{
+//! Allocator that counts requests of a container.
+struct CountingAllocator : public NCollection_BaseAllocator
+{
+  void* Allocate(const size_t theSize) override;
+  void* AllocateOptimal(const size_t theSize) override;
+  void  Free(void* theAddress) override;
+
+  size_t NbBytes = 0; //!< Requested bytes
+  size_t NbFrees = 0; //!< Released allocations
+};
+
+//==================================================================================================
+
+void* CountingAllocator::Allocate(const size_t theSize)
+{
+  NbBytes += theSize;
+  return NCollection_BaseAllocator::Allocate(theSize);
+}
+
+//==================================================================================================
+
+void* CountingAllocator::AllocateOptimal(const size_t theSize)
+{
+  NbBytes += theSize;
+  return NCollection_BaseAllocator::AllocateOptimal(theSize);
+}
+
+//==================================================================================================
+
+void CountingAllocator::Free(void* theAddress)
+{
+  NbFrees += theAddress != nullptr ? 1 : 0;
+  NCollection_BaseAllocator::Free(theAddress);
+}
+
+//==================================================================================================
+
+//! Adds keys to a map and checks that it returns no memory and takes same amount
+//! for each half of keys. An allocator without reuse of freed memory,
+//! like NCollection_IncAllocator, loses no bytes then.
+template <class TheMap, class TheAdd>
+void checkGrowth(const TheAdd& theAdd)
+{
+  const int                      THE_NB_KEYS = 5000;
+  occ::handle<CountingAllocator> anAlloc     = new CountingAllocator();
+  TheMap                         aMap(1, anAlloc);
+  for (int i = 1; i <= THE_NB_KEYS; ++i)
+  {
+    theAdd(aMap, i);
+  }
+  const size_t aFirstHalf = anAlloc->NbBytes;
+  for (int i = THE_NB_KEYS + 1; i <= 2 * THE_NB_KEYS; ++i)
+  {
+    theAdd(aMap, i);
+  }
+  const size_t aSecondHalf = anAlloc->NbBytes - aFirstHalf;
+
+  EXPECT_EQ(anAlloc->NbFrees, 0u);
+  // Last block of nodes may be partly unused, a block is 2 KB at most.
+  EXPECT_LE(aFirstHalf, aSecondHalf + 2048);
+  EXPECT_LE(aSecondHalf, aFirstHalf + 2048);
+}
+} // namespace
+
+TEST(NCollection_BaseAllocatorTest, MapGrowth_CustomAllocator_TakesNodeMemoryOnly)
+{
+  checkGrowth<NCollection_Map<int>>(
+    [](NCollection_Map<int>& theMap, const int theKey) { theMap.Add(theKey); });
+  checkGrowth<NCollection_DataMap<int, int>>(
+    [](NCollection_DataMap<int, int>& theMap, const int theKey) { theMap.Bind(theKey, theKey); });
+  checkGrowth<NCollection_OrderedMap<int>>(
+    [](NCollection_OrderedMap<int>& theMap, const int theKey) { theMap.Add(theKey); });
+  checkGrowth<NCollection_DoubleMap<int, int>>(
+    [](NCollection_DoubleMap<int, int>& theMap, const int theKey) { theMap.Bind(theKey, theKey); });
+  checkGrowth<NCollection_IndexedMap<int>>(
+    [](NCollection_IndexedMap<int>& theMap, const int theKey) { theMap.Add(theKey); });
+  checkGrowth<NCollection_IndexedDataMap<int, int>>(
+    [](NCollection_IndexedDataMap<int, int>& theMap, const int theKey) {
+      theMap.Add(theKey, theKey);
+    });
+}
+
+TEST(NCollection_BaseAllocatorTest, MapRemoveAndAdd_CustomAllocator_ReusesNodeMemory)
+{
+  occ::handle<CountingAllocator> anAlloc = new CountingAllocator();
+  NCollection_Map<int>           aMap(1, anAlloc);
+  NCollection_IndexedMap<int>    anIndexedMap(1, anAlloc);
+  for (int i = 1; i <= 1000; ++i)
+  {
+    aMap.Add(i);
+    anIndexedMap.Add(i);
+  }
+  const size_t aNbBytes = anAlloc->NbBytes;
+
+  for (int i = 1; i <= 10000; ++i)
+  {
+    aMap.Remove(i);
+    aMap.Add(1000 + i);
+    anIndexedMap.RemoveKey(i);
+    anIndexedMap.Add(1000 + i);
+  }
+
+  EXPECT_EQ(anAlloc->NbBytes, aNbBytes);
+  EXPECT_EQ(aMap.Extent(), 1000);
+  EXPECT_EQ(anIndexedMap.Extent(), 1000);
+}
+
+TEST(NCollection_BaseAllocatorTest, MapClearAndReset_IncAllocator_ReusesSameMemory)
+{
+  occ::handle<NCollection_IncAllocator> anAlloc = new NCollection_IncAllocator();
+  NCollection_Map<int>                  aMap(1, anAlloc);
+  NCollection_DataMap<int, int>         aDataMap(1, anAlloc);
+  NCollection_IndexedMap<int>           anIndexedMap(1, anAlloc);
+  void*                                 aFirstEnd = nullptr;
+  for (int aPass = 0; aPass < 5; ++aPass)
+  {
+    for (int i = 1; i <= 2000; ++i)
+    {
+      aMap.Add(i);
+      aDataMap.Bind(i, i);
+      anIndexedMap.Add(i);
+    }
+    // Same address after same requests shows that no allocator memory stays taken.
+    // First pass is skipped, allocator orders its blocks on first reset.
+    void* anEnd = anAlloc->Allocate(8);
+    if (aPass == 1)
+    {
+      aFirstEnd = anEnd;
+    }
+    if (aPass >= 1)
+    {
+      EXPECT_EQ(anEnd, aFirstEnd) << "pass " << aPass;
+    }
+
+    aMap.Clear();
+    aDataMap.Clear();
+    anIndexedMap.Clear();
+    anAlloc->Reset(false);
+  }
+}
+
+TEST(NCollection_BaseAllocatorTest, MapNode_SmallKeyAndIndex_TakeOnePointerPair)
+{
+  // Node of an indexed map of int is chain link, key and index.
+  occ::handle<CountingAllocator> anAlloc = new CountingAllocator();
+  NCollection_IndexedMap<int>    anIndexedMap(1, anAlloc);
+  NCollection_DataMap<int, int>  aDataMap(1, anAlloc);
+  anIndexedMap.Add(1);
+  anIndexedMap.Add(2);
+  EXPECT_EQ(anAlloc->NbBytes, 2 * (sizeof(void*) + 2 * sizeof(int)));
+
+  const size_t aNbBytes = anAlloc->NbBytes;
+  aDataMap.Bind(1, 1);
+  aDataMap.Bind(2, 2);
+  // Block of a node map also has a header of 16 bytes at most.
+  EXPECT_LE(anAlloc->NbBytes - aNbBytes, 16 + 2 * (sizeof(void*) + 2 * sizeof(int)));
 }

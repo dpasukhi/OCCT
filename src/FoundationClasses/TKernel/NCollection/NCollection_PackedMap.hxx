@@ -19,7 +19,7 @@
 #include <Standard_NoSuchObject.hxx>
 #include <Standard_OStream.hxx>
 #include <NCollection_Array1.hxx>
-#include <NCollection_Primes.hxx>
+#include <NCollection_NodePool.hxx>
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +27,7 @@
 #include <iterator>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 //! @brief Optimized Map for integer values of various integral types.
 //!
@@ -168,7 +169,7 @@ private:
     //! Support of Map interface.
     size_t HashCode(size_t theUpper) const
     {
-      return static_cast<size_t>(myMask >> MaskLowBits) % theUpper + 1;
+      return hashCode(static_cast<IndexType>(myMask >> MaskLowBits), theUpper);
     }
 
     //! Support of Map interface.
@@ -450,7 +451,8 @@ public:
       : myData1(theOther.myData1),
         myNbBuckets(theOther.myNbBuckets),
         myNbPackedMapNodes(theOther.myNbPackedMapNodes),
-        myExtent(theOther.myExtent)
+        myExtent(theOther.myExtent),
+        myPool(std::move(theOther.myPool))
   {
     theOther.myData1            = nullptr;
     theOther.myNbBuckets        = 1;
@@ -464,10 +466,11 @@ public:
     if (this != &theOther)
     {
       Clear();
-      myData1                     = theOther.myData1;
-      myNbBuckets                 = theOther.myNbBuckets;
-      myNbPackedMapNodes          = theOther.myNbPackedMapNodes;
-      myExtent                    = theOther.myExtent;
+      myData1            = theOther.myData1;
+      myNbBuckets        = theOther.myNbBuckets;
+      myNbPackedMapNodes = theOther.myNbPackedMapNodes;
+      myExtent           = theOther.myExtent;
+      myPool.Swap(theOther.myPool);
       theOther.myData1            = nullptr;
       theOther.myNbBuckets        = 1;
       theOther.myNbPackedMapNodes = 0;
@@ -492,7 +495,8 @@ public:
           for (const PackedMapNode* p = theOther.myData1[i]; p != nullptr;)
           {
             const size_t aHashCode = p->HashCode(nBuckets);
-            myData1[aHashCode]     = new PackedMapNode(p->Mask(), p->Data(), myData1[aHashCode]);
+            myData1[aHashCode] =
+              ::new (allocateNode()) PackedMapNode(p->Mask(), p->Data(), myData1[aHashCode]);
             ++myNbPackedMapNodes;
             p = p->Next();
           }
@@ -506,14 +510,15 @@ public:
   //! Resize the map
   void ReSize(const size_t theNbBuckets)
   {
-    size_t aNewBuck = NCollection_Primes::NextPrimeForMap(theNbBuckets);
-    if (aNewBuck <= myNbBuckets)
+    // Bucket count is a power of two, as hashCode() requires.
+    size_t aNewBuck = 8;
+    while (aNewBuck < theNbBuckets || (myData1 == nullptr && aNewBuck < myNbBuckets))
     {
-      if (!IsEmpty())
-      {
-        return;
-      }
-      aNewBuck = myNbBuckets;
+      aNewBuck <<= 1;
+    }
+    if (myData1 != nullptr && aNewBuck <= myNbBuckets)
+    {
+      return;
     }
 
     const size_t    aBucketCount = aNewBuck + 1;
@@ -551,22 +556,8 @@ public:
   //! Clear the map
   void Clear()
   {
-    if (!IsEmpty())
-    {
-      for (size_t aBucketIter = 0; aBucketIter <= myNbBuckets; ++aBucketIter)
-      {
-        if (myData1[aBucketIter])
-        {
-          for (PackedMapNode* aSubNodeIter = myData1[aBucketIter]; aSubNodeIter != nullptr;)
-          {
-            PackedMapNode* q = aSubNodeIter->Next();
-            delete aSubNodeIter;
-            aSubNodeIter = q;
-          }
-        }
-      }
-    }
-
+    // Nodes have no destructor and all of them live in pool blocks.
+    myPool.Release(NCollection_BaseAllocator::CommonBaseAllocator());
     myNbPackedMapNodes = 0;
     Standard::Free(myData1);
     myData1  = nullptr;
@@ -601,7 +592,7 @@ public:
       }
     }
 
-    myData1[aHashCode] = new PackedMapNode(theKey, aBucketHead);
+    myData1[aHashCode] = ::new (allocateNode()) PackedMapNode(theKey, aBucketHead);
     ++myNbPackedMapNodes;
     ++myExtent;
     return true;
@@ -662,7 +653,7 @@ public:
             {
               aBucketHead = p->Next();
             }
-            delete p;
+            myPool.Free(p);
           }
         }
         return aResult;
@@ -824,7 +815,9 @@ protected:
   //! Compute hash code for a key index.
   static size_t hashCode(IndexType theKeyIndex, size_t theNbBuckets)
   {
-    return static_cast<size_t>(theKeyIndex) % theNbBuckets + 1;
+    // theNbBuckets is a power of two. Multiplication spreads keys with a regular step.
+    const uint64_t aMixed = static_cast<uint64_t>(theKeyIndex) * UINT64_C(0x9e3779b97f4a7c15);
+    return static_cast<size_t>((aMixed >> 32) & (theNbBuckets - 1)) + 1;
   }
 
   //! Compute the population (i.e., the number of non-zero bits) of the block.
@@ -970,10 +963,23 @@ protected:
   }
 
 private:
-  PackedMapNode** myData1;            //!< data array
-  size_t          myNbBuckets;        //!< number of buckets (size of data array)
-  size_t          myNbPackedMapNodes; //!< amount of packed map nodes
-  size_t          myExtent;           //!< extent of this map (number of unpacked integer keys)
+  //! Returns storage for one node.
+  void* allocateNode()
+  {
+    void* aNode = myPool.Allocate(sizeof(PackedMapNode));
+    return aNode != nullptr
+             ? aNode
+             : myPool.AllocateInNewBlock(sizeof(PackedMapNode),
+                                         myNbPackedMapNodes / 2,
+                                         NCollection_BaseAllocator::CommonBaseAllocator());
+  }
+
+private:
+  PackedMapNode**      myData1;            //!< data array
+  size_t               myNbBuckets;        //!< number of buckets (size of data array)
+  size_t               myNbPackedMapNodes; //!< amount of packed map nodes
+  size_t               myExtent;           //!< extent of this map (number of unpacked integer keys)
+  NCollection_NodePool myPool;             //!< node blocks and removed nodes
 };
 
 // Include algorithm header after class definition to avoid circular dependency

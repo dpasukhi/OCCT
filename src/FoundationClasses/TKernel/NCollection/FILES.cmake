@@ -20,6 +20,8 @@ set(OCCT_NCollection_FILES
   NCollection_BaseList.hxx
   NCollection_BaseMap.cxx
   NCollection_BaseMap.hxx
+  NCollection_BaseNodeMap.cxx
+  NCollection_BaseNodeMap.hxx
   NCollection_BaseSequence.cxx
   NCollection_BaseSequence.hxx
   NCollection_Buffer.hxx
@@ -57,6 +59,8 @@ set(OCCT_NCollection_FILES
   NCollection_MapAlgo.hxx
   NCollection_Mat3.hxx
   NCollection_Mat4.hxx
+  NCollection_NodePool.cxx
+  NCollection_NodePool.hxx
   NCollection_OccAllocator.hxx
   NCollection_OrderedDataMap.hxx
   NCollection_OrderedMap.hxx

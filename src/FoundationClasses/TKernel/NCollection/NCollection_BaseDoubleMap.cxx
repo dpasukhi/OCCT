@@ -46,17 +46,10 @@ bool NCollection_BaseDoubleMap::beginResize(const size_t            theExtent,
                                             NCollection_ListNode**& theData1,
                                             NCollection_ListNode**& theData2) const
 {
-  theNewBuckets = nextPrimeForMap(theExtent);
-  if (theNewBuckets <= myNbBuckets)
+  theNewBuckets = growthTarget(theExtent);
+  if (theNewBuckets == 0)
   {
-    if (!myData1)
-    {
-      theNewBuckets = myNbBuckets;
-    }
-    else
-    {
-      return false;
-    }
+    return false;
   }
 
   theData1 = allocateDoubleBuckets(theNewBuckets, theData2);
@@ -79,40 +72,17 @@ void NCollection_BaseDoubleMap::endResize(const size_t           theExtent,
 
 //=================================================================================================
 
-void NCollection_BaseDoubleMap::destroy(NCollection_DelMapNode fDel, const bool theReleaseMemory)
+void NCollection_BaseDoubleMap::clearNodes(const bool           theReleaseMemory,
+                                           const NodeDestructor theDestroy)
 {
-  if (!IsEmpty())
-  {
-    const size_t aNbBuckets = NbBuckets();
-    for (size_t anIndex = 0; anIndex < aNbBuckets; ++anIndex)
-    {
-      if (myData1[anIndex] != nullptr)
-      {
-        NCollection_ListNode* aCurrent = myData1[anIndex];
-        while (aCurrent != nullptr)
-        {
-          NCollection_ListNode* aNext = aCurrent->Next();
-          fDel(aCurrent, myAllocator);
-          aCurrent = aNext;
-        }
-        if (!theReleaseMemory)
-        {
-          myData1[anIndex] = nullptr;
-        }
-      }
-    }
-    mySize = 0;
-  }
-
+  NCollection_BaseNodeMap::clearNodes(theReleaseMemory, theDestroy);
   if (theReleaseMemory)
   {
-    Standard::Free(myData1);
-    myData1 = nullptr;
     myData2 = nullptr;
   }
   else if (myData2 != nullptr)
   {
-    std::memset(myData2, 0, NbBuckets() * sizeof(NCollection_ListNode*));
+    std::memset(myData2, 0, myNbBuckets * sizeof(NCollection_ListNode*));
   }
 }
 

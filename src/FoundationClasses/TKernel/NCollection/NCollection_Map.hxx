@@ -16,6 +16,7 @@
 #ifndef NCollection_Map_HeaderFile
 #define NCollection_Map_HeaderFile
 
+#include <NCollection_BaseNodeMap.hxx>
 #include <NCollection_MapAlgo.hxx>
 #include <NCollection_DataMap.hxx>
 #include <NCollection_DefaultHasher.hxx>
@@ -59,7 +60,7 @@
  */
 
 template <class TheKeyType, class Hasher = NCollection_DefaultHasher<TheKeyType>>
-class NCollection_Map : public NCollection_BaseMap
+class NCollection_Map : public NCollection_BaseNodeMap
 {
 public:
   //! STL-compliant typedef for key type
@@ -185,14 +186,14 @@ public:
 
   //! Empty constructor.
   NCollection_Map()
-      : NCollection_BaseMap(1, occ::handle<NCollection_BaseAllocator>())
+      : NCollection_BaseNodeMap(1, occ::handle<NCollection_BaseAllocator>())
   {
   }
 
   //! Constructor
   explicit NCollection_Map(const size_t                                  theNbBuckets,
                            const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator)
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator)
   {
   }
 
@@ -210,7 +211,7 @@ public:
   explicit NCollection_Map(const Hasher&                                 theHasher,
                            const size_t                                  theNbBuckets = 1,
                            const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator),
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator),
         myHasher(theHasher)
   {
   }
@@ -232,7 +233,7 @@ public:
   explicit NCollection_Map(Hasher&&                                      theHasher,
                            const size_t                                  theNbBuckets = 1,
                            const occ::handle<NCollection_BaseAllocator>& theAllocator = nullptr)
-      : NCollection_BaseMap(theNbBuckets, theAllocator),
+      : NCollection_BaseNodeMap(theNbBuckets, theAllocator),
         myHasher(std::move(theHasher))
   {
   }
@@ -249,13 +250,13 @@ public:
 
   //! Copy constructor
   NCollection_Map(const NCollection_Map& theOther)
-      : NCollection_BaseMap(theOther.NbBuckets(), theOther.myAllocator),
+      : NCollection_BaseNodeMap(theOther.NbBuckets(), theOther.myAllocator),
         myHasher(theOther.myHasher)
   {
     const size_t aSize = theOther.Size();
     if (aSize == 0)
       return;
-    ReSize(aSize - 1);
+    ReSize(aSize);
     for (Iterator anIter(theOther); anIter.More(); anIter.Next())
       Add(anIter.Key());
   }
@@ -263,7 +264,7 @@ public:
   //! Move constructor
   NCollection_Map(NCollection_Map&& theOther) noexcept(
     std::is_nothrow_move_constructible<Hasher>::value)
-      : NCollection_BaseMap(theOther.NbBuckets(), theOther.myAllocator),
+      : NCollection_BaseNodeMap(theOther.NbBuckets(), theOther.myAllocator),
         myHasher(std::move(theOther.myHasher))
   {
     exchangeMapsData(theOther);
@@ -292,7 +293,7 @@ public:
     const size_t aSize = theOther.Size();
     if (aSize > 0)
     {
-      ReSize(aSize - 1);
+      ReSize(aSize);
       Iterator anIter(theOther);
       for (; anIter.More(); anIter.Next())
         Add(anIter.Key());
@@ -318,36 +319,9 @@ public:
   //! @param[in] theN expected number of entries
   void Reserve(const size_t theN) { ReSize(theN); }
 
-  //! ReSize
-  void ReSize(const size_t N)
-  {
-    NCollection_ListNode** newdata = nullptr;
-    size_t                 newBuck;
-    if (beginResize(N, newBuck, newdata))
-    {
-      if (myData1)
-      {
-        MapNode** olddata = (MapNode**)myData1;
-        MapNode * p, *q;
-        for (size_t i = 0; i < NbBuckets(); ++i)
-        {
-          if (olddata[i])
-          {
-            p = olddata[i];
-            while (p)
-            {
-              const size_t k = hashCode(p->Key(), newBuck);
-              q              = (MapNode*)p->Next();
-              p->Next()      = newdata[k];
-              newdata[k]     = p;
-              p              = q;
-            }
-          }
-        }
-      }
-      endResize(N, newBuck, newdata);
-    }
-  }
+  //! Grows bucket table for given number of entries. Entries do not move.
+  //! @param[in] N expected number of entries
+  void ReSize(const size_t N) { this->rehashNodes(N, &bucketOfNode); }
 
   void ReSize(const int N)
   {
@@ -444,7 +418,7 @@ public:
         else
           data[k] = (MapNode*)p->Next();
         p->~MapNode();
-        this->myAllocator->Free(p);
+        this->freeNode(p);
         return true;
       }
       q = p;
@@ -455,7 +429,10 @@ public:
 
   //! Clear data. If doReleaseMemory is false then the table of
   //! buckets is not released and will be reused.
-  void Clear(const bool doReleaseMemory = false) { destroy(MapNode::delNode, doReleaseMemory); }
+  void Clear(const bool doReleaseMemory = false)
+  {
+    this->clearNodes(doReleaseMemory, nodeDestructor());
+  }
 
   //! Clear data and reset allocator
   void Clear(const occ::handle<NCollection_BaseAllocator>& theAllocator)
@@ -628,6 +605,28 @@ protected:
     return myHasher(theKey1, theKey2);
   }
 
+  //! Returns bucket of a node.
+  static size_t bucketOfNode(const NCollection_ListNode* theNode,
+                             const NCollection_BaseMap&  theMap,
+                             const size_t                theNbBuckets)
+  {
+    return static_cast<const NCollection_Map&>(theMap).hashCode(
+      static_cast<const MapNode*>(theNode)->Key(),
+      theNbBuckets);
+  }
+
+  //! Calls destructor of a node.
+  static void destroyNode(NCollection_ListNode* theNode)
+  {
+    static_cast<MapNode*>(theNode)->~MapNode();
+  }
+
+  //! Returns destructor of a node, null if nodes need none.
+  static constexpr NodeDestructor nodeDestructor() noexcept
+  {
+    return std::is_trivially_destructible<MapNode>::value ? nullptr : &destroyNode;
+  }
+
   size_t hashCode(const TheKeyType& theKey, const size_t theUpperBound) const
   {
     return bucketIndex(myHasher(theKey), theUpperBound);
@@ -643,7 +642,7 @@ protected:
     -> std::conditional_t<ReturnRef, const TheKeyType&, bool>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     MapNode* aNode;
     size_t   aHash;
     if (lookup(theKey, aNode, aHash))
@@ -654,7 +653,8 @@ protected:
         return false;
     }
     MapNode** data = (MapNode**)myData1;
-    data[aHash]    = new (this->myAllocator) MapNode(std::forward<K>(theKey), data[aHash]);
+    data[aHash] =
+      ::new (this->allocateNode(sizeof(MapNode))) MapNode(std::forward<K>(theKey), data[aHash]);
     increment();
     if constexpr (ReturnRef)
       return data[aHash]->Key();
@@ -672,7 +672,7 @@ protected:
     -> std::conditional_t<ReturnRef, const TheKeyType&, bool>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     // First construct the key to compute hash and check for existence
     TheKeyType aTempKey(std::forward<Args>(theArgs)...);
     MapNode*   aNode;
@@ -691,7 +691,8 @@ protected:
         return false;
     }
     MapNode** data = (MapNode**)myData1;
-    data[aHash]    = new (this->myAllocator) MapNode(std::move(aTempKey), data[aHash]);
+    data[aHash] =
+      ::new (this->allocateNode(sizeof(MapNode))) MapNode(std::move(aTempKey), data[aHash]);
     increment();
     if constexpr (ReturnRef)
       return data[aHash]->Key();

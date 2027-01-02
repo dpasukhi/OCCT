@@ -31,17 +31,21 @@
 #include <type_traits>
 #include <utility>
 
-/**
- * Purpose:     An indexed map is used to  store  keys and to bind
- *              an index to them.  Each new key stored in  the map
- *              gets an index.  Index are incremented  as keys are
- *              stored in the map. A key can be found by the index
- *              and an index by the  key. No key  but the last can
- *              be removed so the indices are in the range 1..Extent.
- *              See  the  class   Map   from NCollection   for   a
- *              discussion about the number of buckets.
- */
-
+//! An indexed map stores keys and binds an index to each of them.
+//! Indices are in range 1 .. Extent(). A new key gets index Extent() + 1.
+//! A key is found by its index in constant time and an index by its key through hashing.
+//!
+//! Keys are kept in blocks addressed by index, see NCollection_BaseIndexedMap.
+//! A reference to a key stays valid when other keys are added.
+//! RemoveFromIndex(), RemoveKey() and Swap() move keys between indices.
+//! After them a reference to removed, last or swapped key must not be used.
+//! Key type needs move or copy constructor that does not throw.
+//! @code
+//!   NCollection_IndexedMap<int> aMap;
+//!   const int anIndex = aMap.Add(42);      // 1
+//!   const int aKey    = aMap.FindKey(1);   // 42
+//!   for (const int aValue : aMap) { ... }  // index order
+//! @endcode
 template <class TheKeyType, class Hasher = NCollection_DefaultHasher<TheKeyType>>
 class NCollection_IndexedMap : public NCollection_BaseIndexedMap
 {
@@ -57,20 +61,23 @@ public:
   using const_pointer   = const TheKeyType*;
 
 protected:
-  //! Adaptation of the TListNode to the INDEXEDmap
-  class IndexedMapNode : public NCollection_TListNode<TheKeyType>
+  //! Node of indexed map. Key and index are fields of one class,
+  //! so index takes padding after a small key.
+  class IndexedMapNode : public NCollection_ListNode
   {
   public:
     //! Constructor with 'Next'
     IndexedMapNode(const TheKeyType& theKey1, const int theIndex, NCollection_ListNode* theNext1)
-        : NCollection_TListNode<TheKeyType>(theKey1, theNext1),
+        : NCollection_ListNode(theNext1),
+          myKey1(theKey1),
           myIndex(theIndex)
     {
     }
 
     //! Constructor with 'Next'
     IndexedMapNode(TheKeyType&& theKey1, const int theIndex, NCollection_ListNode* theNext1)
-        : NCollection_TListNode<TheKeyType>(std::forward<TheKeyType>(theKey1), theNext1),
+        : NCollection_ListNode(theNext1),
+          myKey1(std::forward<TheKeyType>(theKey1)),
           myIndex(theIndex)
     {
     }
@@ -81,29 +88,36 @@ protected:
                    const int             theIndex,
                    NCollection_ListNode* theNext1,
                    Args&&... theArgs)
-        : NCollection_TListNode<TheKeyType>(std::in_place,
-                                            theNext1,
-                                            std::forward<Args>(theArgs)...),
+        : NCollection_ListNode(theNext1),
+          myKey1(std::forward<Args>(theArgs)...),
           myIndex(theIndex)
     {
     }
 
     //! Key1
-    TheKeyType& Key1() noexcept { return this->ChangeValue(); }
+    TheKeyType& Key1() noexcept { return myKey1; }
+
+    //! Key1
+    const TheKeyType& Key1() const noexcept { return myKey1; }
 
     //! Index
     int& Index() noexcept { return myIndex; }
 
-    //! Static deleter to be passed to BaseList
-    static void delNode(NCollection_ListNode*                   theNode,
-                        occ::handle<NCollection_BaseAllocator>& theAl) noexcept
+    //! Builds node at thePlace from moved key of theSource and destroys theSource.
+    static IndexedMapNode* relocate(void*                 thePlace,
+                                    IndexedMapNode&       theSource,
+                                    const int             theIndex,
+                                    NCollection_ListNode* theNext)
     {
-      ((IndexedMapNode*)theNode)->~IndexedMapNode();
-      theAl->Free(theNode);
+      IndexedMapNode* aNode =
+        ::new (thePlace) IndexedMapNode(std::move(theSource.Key1()), theIndex, theNext);
+      theSource.~IndexedMapNode();
+      return aNode;
     }
 
   private:
-    int myIndex;
+    TheKeyType myKey1;  //!< Key
+    int        myIndex; //!< 1-based index
   };
 
 public:
@@ -297,15 +311,14 @@ public:
     int anExt = theOther.Extent();
     if (anExt)
     {
-      ReSize(anExt - 1); // mySize is same after resize
+      ReSize(anExt);
       for (int anIndexIter = 1; anIndexIter <= anExt; ++anIndexIter)
       {
         const TheKeyType& aKey1 = theOther.FindKey(anIndexIter);
         const size_t      iK1   = hashCode(aKey1, NbBuckets());
-        IndexedMapNode*   pNode =
-          new (this->myAllocator) IndexedMapNode(aKey1, anIndexIter, myData1[iK1]);
-        myData1[iK1]             = pNode;
-        myData2[anIndexIter - 1] = pNode;
+        IndexedMapNode*   pNode = ::new (this->template appendSlot<IndexedMapNode>())
+          IndexedMapNode(aKey1, anIndexIter, myData1[iK1]);
+        myData1[iK1] = pNode;
         increment();
       }
     }
@@ -333,39 +346,9 @@ public:
   //! @param[in] theN expected number of entries
   void Reserve(const size_t theN) { ReSize(theN); }
 
-  //! ReSize
-  void ReSize(const size_t theExtent)
-  {
-    NCollection_ListNode** ppNewData1 = nullptr;
-    size_t                 newBuck;
-    const size_t           aRequestedBuckets = nextPrimeForMap(theExtent);
-    if (aRequestedBuckets <= NbBuckets() && myData1 != nullptr)
-      return;
-    newBuck = !myData1 && aRequestedBuckets <= NbBuckets() ? NbBuckets() : aRequestedBuckets;
-    resizeIndexTable(newBuck);
-    if (beginResize(theExtent, newBuck, ppNewData1))
-    {
-      if (myData1)
-      {
-        for (size_t aBucketIter = 0; aBucketIter < NbBuckets(); ++aBucketIter)
-        {
-          if (myData1[aBucketIter])
-          {
-            IndexedMapNode* p = (IndexedMapNode*)myData1[aBucketIter];
-            while (p)
-            {
-              const size_t    iK1 = hashCode(p->Key1(), newBuck);
-              IndexedMapNode* q   = (IndexedMapNode*)p->Next();
-              p->Next()           = ppNewData1[iK1];
-              ppNewData1[iK1]     = p;
-              p                   = q;
-            }
-          }
-        }
-      }
-      endResize(theExtent, newBuck, ppNewData1);
-    }
-  }
+  //! Grows bucket table for given number of keys. Keys do not move.
+  //! @param[in] theExtent expected number of keys
+  void ReSize(const size_t theExtent) { this->rehashNodes(theExtent, nodeTraits(), &bucketOfNode); }
 
   void ReSize(const int theExtent) { ReSize(static_cast<size_t>(theExtent < 0 ? 0 : theExtent)); }
 
@@ -444,7 +427,7 @@ public:
     IndexedMapNode* p;
     if (!lookup(theKey1, p))
       return std::nullopt;
-    return std::cref(p->Value());
+    return std::cref(p->Key1());
   }
 
   //! Substitute
@@ -468,19 +451,10 @@ public:
       return;
     }
     // Find the node for the index I
-    aNode = (IndexedMapNode*)myData2[theIndex - 1];
+    aNode = this->template nodeAt<IndexedMapNode>(theIndex);
 
     // remove the old key
-    const size_t    iK = hashCode(aNode->Key1(), NbBuckets());
-    IndexedMapNode* q  = (IndexedMapNode*)myData1[iK];
-    if (q == aNode)
-      myData1[iK] = (IndexedMapNode*)aNode->Next();
-    else
-    {
-      while (q->Next() != aNode)
-        q = (IndexedMapNode*)q->Next();
-      q->Next() = aNode->Next();
-    }
+    *linkTo(aNode, hashCode(aNode->Key1(), NbBuckets())) = aNode->Next();
 
     // update the node
     aNode->Key1()  = theKey1;
@@ -496,6 +470,7 @@ public:
   }
 
   //! Swaps two elements with the given indices.
+  //! Keys move, so references to both keys then refer to other key.
   void Swap(const size_t theIndex1, const size_t theIndex2)
   {
     Standard_OutOfRange_Raise_if(theIndex1 == 0 || theIndex1 > Size() || theIndex2 == 0
@@ -507,11 +482,7 @@ public:
       return;
     }
 
-    IndexedMapNode* aP1 = (IndexedMapNode*)myData2[theIndex1 - 1];
-    IndexedMapNode* aP2 = (IndexedMapNode*)myData2[theIndex2 - 1];
-    std::swap(aP1->Index(), aP2->Index());
-    myData2[theIndex2 - 1] = aP1;
-    myData2[theIndex1 - 1] = aP2;
+    this->swapNodes(theIndex1, theIndex2, nodeTraits(), &bucketOfNode);
   }
 
   void Swap(const int theIndex1, const int theIndex2)
@@ -527,38 +498,16 @@ public:
     const size_t aLastIndex = Size();
     Standard_OutOfRange_Raise_if(aLastIndex == 0, "NCollection_IndexedMap::RemoveLast");
 
-    // Find the node for the last index and remove it
-    IndexedMapNode* p       = (IndexedMapNode*)myData2[aLastIndex - 1];
-    myData2[aLastIndex - 1] = nullptr;
-
-    // remove the key
-    const size_t    iK1 = hashCode(p->Key1(), NbBuckets());
-    IndexedMapNode* q   = (IndexedMapNode*)myData1[iK1];
-    if (q == p)
-      myData1[iK1] = (IndexedMapNode*)p->Next();
-    else
-    {
-      while (q->Next() != p)
-        q = (IndexedMapNode*)q->Next();
-      q->Next() = p->Next();
-    }
-    p->~IndexedMapNode();
-    this->myAllocator->Free(p);
-    decrement();
+    this->removeNode(aLastIndex, nodeTraits(), &bucketOfNode);
   }
 
   //! Remove the key of the given index.
-  //! Caution! The index of the last key can be changed.
+  //! Caution! Last key is moved to given index.
   void RemoveFromIndex(const size_t theIndex)
   {
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > Size(),
                                  "NCollection_IndexedMap::RemoveFromIndex");
-    const size_t aLastInd = Size();
-    if (theIndex != aLastInd)
-    {
-      Swap(theIndex, aLastInd);
-    }
-    RemoveLast();
+    this->removeNode(theIndex, nodeTraits(), &bucketOfNode);
   }
 
   void RemoveFromIndex(const int theIndex)
@@ -569,16 +518,21 @@ public:
   }
 
   //! Remove the given key.
-  //! Caution! The index of the last key can be changed.
+  //! Caution! Last key is moved to index of removed key.
+  //! @return true if key was in map
   bool RemoveKey(const TheKeyType& theKey1)
   {
-    int anIndToRemove = FindIndex(theKey1);
-    if (anIndToRemove < 1)
+    IndexedMapNode* aNode;
+    size_t          aHash;
+    if (!lookup(theKey1, aNode, aHash))
     {
       return false;
     }
-
-    RemoveFromIndex(static_cast<size_t>(anIndToRemove));
+    this->removeNode(aNode,
+                     static_cast<size_t>(aNode->Index()),
+                     aHash,
+                     nodeTraits(),
+                     &bucketOfNode);
     return true;
   }
 
@@ -587,8 +541,7 @@ public:
   {
     Standard_OutOfRange_Raise_if(theIndex == 0 || theIndex > Size(),
                                  "NCollection_IndexedMap::FindKey");
-    IndexedMapNode* pNode2 = (IndexedMapNode*)myData2[theIndex - 1];
-    return pNode2->Key1();
+    return this->template nodeAt<IndexedMapNode>(theIndex)->Key1();
   }
 
   const TheKeyType& FindKey(const int theIndex) const
@@ -617,8 +570,7 @@ public:
   //! buckets is not released and will be reused.
   void Clear(const bool doReleaseMemory = false)
   {
-    destroy(IndexedMapNode::delNode, doReleaseMemory);
-    clearIndexTable(doReleaseMemory);
+    this->clearNodes(doReleaseMemory, nodeTraits());
   }
 
   //! Clear data and reset allocator
@@ -671,6 +623,58 @@ protected:
     return false; // Not found
   }
 
+  //! Returns bucket of a node.
+  static size_t bucketOfNode(const NCollection_ListNode* theNode,
+                             const NCollection_BaseMap&  theMap,
+                             const size_t                theNbBuckets)
+  {
+    return static_cast<const NCollection_IndexedMap&>(theMap).hashCode(
+      static_cast<const IndexedMapNode*>(theNode)->Key1(),
+      theNbBuckets);
+  }
+
+  //! Calls destructor of a node.
+  static void destroyNode(NCollection_ListNode* theNode)
+  {
+    static_cast<IndexedMapNode*>(theNode)->~IndexedMapNode();
+  }
+
+  //! Builds a node at thePlace from moved content of theSource and destroys theSource.
+  static void relocateNode(void*                 thePlace,
+                           NCollection_ListNode* theSource,
+                           const int             theIndex,
+                           NCollection_ListNode* theNext)
+  {
+    IndexedMapNode::relocate(thePlace, *static_cast<IndexedMapNode*>(theSource), theIndex, theNext);
+  }
+
+  //! Exchanges content of two nodes. Index and chain link of each place stay.
+  static void swapNodeContent(NCollection_ListNode* theNode1, NCollection_ListNode* theNode2)
+  {
+    IndexedMapNode* const                 aNode1 = static_cast<IndexedMapNode*>(theNode1);
+    IndexedMapNode* const                 aNode2 = static_cast<IndexedMapNode*>(theNode2);
+    const int                             anIdx1 = aNode1->Index();
+    const int                             anIdx2 = aNode2->Index();
+    NCollection_ListNode*                 aNext1 = aNode1->Next();
+    NCollection_ListNode*                 aNext2 = aNode2->Next();
+    alignas(IndexedMapNode) unsigned char aBuffer[sizeof(IndexedMapNode)];
+    IndexedMapNode* aTemp = IndexedMapNode::relocate(aBuffer, *aNode1, 0, nullptr);
+    IndexedMapNode::relocate(aNode1, *aNode2, anIdx1, aNext1);
+    IndexedMapNode::relocate(aNode2, *aTemp, anIdx2, aNext2);
+  }
+
+  //! Returns node operations for storage code of base class.
+  static const IndexedNodeTraits& nodeTraits() noexcept
+  {
+    static constexpr IndexedNodeTraits THE_TRAITS = {
+      sizeof(IndexedMapNode),
+      blockLog(sizeof(IndexedMapNode)),
+      std::is_trivially_destructible<IndexedMapNode>::value ? nullptr : &destroyNode,
+      &relocateNode,
+      &swapNodeContent};
+    return THE_TRAITS;
+  }
+
   bool isEqual(const TheKeyType& theKey1, const TheKeyType& theKey2) const
   {
     return myHasher(theKey1, theKey2);
@@ -692,7 +696,7 @@ protected:
   {
     if (resizable())
     {
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     }
     IndexedMapNode* aNode;
     size_t          aHash;
@@ -704,10 +708,9 @@ protected:
         return aNode->Index();
     }
     const int aNewIndex = Extent() + 1;
-    aNode =
-      new (this->myAllocator) IndexedMapNode(std::forward<K>(theKey1), aNewIndex, myData1[aHash]);
-    myData1[aHash]         = aNode;
-    myData2[aNewIndex - 1] = aNode;
+    aNode               = ::new (this->template appendSlot<IndexedMapNode>())
+      IndexedMapNode(std::forward<K>(theKey1), aNewIndex, myData1[aHash]);
+    myData1[aHash] = aNode;
     increment();
     if constexpr (ReturnRef)
       return aNode->Key1();
@@ -725,7 +728,7 @@ protected:
     -> std::conditional_t<ReturnRef, const TheKeyType&, int>
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     // First construct the key to compute hash and check for existence
     TheKeyType      aTempKey(std::forward<Args>(theArgs)...);
     IndexedMapNode* aNode;
@@ -740,9 +743,9 @@ protected:
         return aNode->Index();
     }
     const int aNewIndex = Extent() + 1;
-    aNode = new (this->myAllocator) IndexedMapNode(std::move(aTempKey), aNewIndex, myData1[aHash]);
-    myData1[aHash]         = aNode;
-    myData2[aNewIndex - 1] = aNode;
+    aNode               = ::new (this->template appendSlot<IndexedMapNode>())
+      IndexedMapNode(std::move(aTempKey), aNewIndex, myData1[aHash]);
+    myData1[aHash] = aNode;
     increment();
     if constexpr (ReturnRef)
       return aNode->Key1();

@@ -11,12 +11,16 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include <NCollection_IncAllocator.hxx>
 #include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_LinearVector.hxx>
 #include <TCollection_AsciiString.hxx>
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <random>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // Basic test types for the IndexedDataMap
@@ -1332,4 +1336,177 @@ TEST(NCollection_IndexedDataMapTest, ItemsIteratorEquality)
   auto anIt3 = aView.begin();
   ++anIt3;
   EXPECT_EQ(anIt2, anIt3);
+}
+
+namespace
+{
+// Hasher that puts all keys in one chain, to test chain updates.
+struct OneChainHasher
+{
+  size_t operator()(const int) const noexcept;
+  bool   operator()(const int theKey1, const int theKey2) const noexcept;
+};
+
+//==================================================================================================
+
+size_t OneChainHasher::operator()(const int) const noexcept
+{
+  return 7;
+}
+
+//==================================================================================================
+
+bool OneChainHasher::operator()(const int theKey1, const int theKey2) const noexcept
+{
+  return theKey1 == theKey2;
+}
+
+// Applies random operations to a map and to lists of keys and items, then compares them.
+template <class TheMap>
+void runRandomOps(TheMap& theMap, const int theNbSteps, const int theKeyRange)
+{
+  std::mt19937                                      aGen(777);
+  NCollection_LinearVector<int>                     aKeys;
+  NCollection_LinearVector<TCollection_AsciiString> anItems;
+  for (int aStep = 0; aStep < theNbSteps; ++aStep)
+  {
+    const int    aKey  = static_cast<int>(aGen() % static_cast<unsigned>(theKeyRange));
+    const int    anOp  = static_cast<int>(aGen() % 10);
+    const size_t aSize = aKeys.Size();
+    size_t       aPos  = aSize;
+    for (size_t i = 0; i < aSize; ++i)
+    {
+      if (aKeys[i] == aKey)
+      {
+        aPos = i;
+        break;
+      }
+    }
+    if (anOp < 5)
+    {
+      const TCollection_AsciiString anItem(aStep);
+      const int                     anIndex = theMap.Add(aKey, anItem);
+      if (aPos == aSize)
+      {
+        aKeys.Append(aKey);
+        anItems.Append(anItem);
+      }
+      ASSERT_EQ(anIndex, static_cast<int>(aPos + 1));
+    }
+    else if (anOp < 8)
+    {
+      ASSERT_EQ(theMap.Contains(aKey), aPos != aSize);
+      theMap.RemoveKey(aKey);
+      if (aPos != aSize)
+      {
+        aKeys[aPos]   = aKeys[aSize - 1];
+        anItems[aPos] = anItems[aSize - 1];
+        aKeys.EraseLast();
+        anItems.EraseLast();
+      }
+    }
+    else if (anOp == 8 && aSize != 0)
+    {
+      theMap.RemoveLast();
+      aKeys.EraseLast();
+      anItems.EraseLast();
+    }
+    else if (aSize >= 2)
+    {
+      const size_t anIdx1 = 1 + aGen() % aSize;
+      const size_t anIdx2 = 1 + aGen() % aSize;
+      theMap.Swap(anIdx1, anIdx2);
+      std::swap(aKeys[anIdx1 - 1], aKeys[anIdx2 - 1]);
+      std::swap(anItems[anIdx1 - 1], anItems[anIdx2 - 1]);
+    }
+    ASSERT_EQ(theMap.Size(), aKeys.Size());
+  }
+  for (size_t anIdx = 1; anIdx <= aKeys.Size(); ++anIdx)
+  {
+    EXPECT_EQ(theMap.FindKey(anIdx), aKeys[anIdx - 1]);
+    EXPECT_EQ(theMap.FindIndex(aKeys[anIdx - 1]), static_cast<int>(anIdx));
+    EXPECT_TRUE(theMap.FindFromIndex(anIdx).IsEqual(anItems[anIdx - 1]));
+    EXPECT_TRUE(theMap.FindFromKey(aKeys[anIdx - 1]).IsEqual(anItems[anIdx - 1]));
+  }
+}
+} // namespace
+
+TEST(NCollection_IndexedDataMapTest, RandomOps_DefaultHasher_MatchesLists)
+{
+  NCollection_IndexedDataMap<int, TCollection_AsciiString> aMap;
+  runRandomOps(aMap, 20000, 300);
+}
+
+TEST(NCollection_IndexedDataMapTest, RandomOps_OneChain_MatchesLists)
+{
+  NCollection_IndexedDataMap<int, TCollection_AsciiString, OneChainHasher> aMap;
+  runRandomOps(aMap, 5000, 40);
+}
+
+TEST(NCollection_IndexedDataMapTest, RandomOps_IncAllocator_MatchesLists)
+{
+  occ::handle<NCollection_IncAllocator>                    anAlloc = new NCollection_IncAllocator();
+  NCollection_IndexedDataMap<int, TCollection_AsciiString> aMap(1, anAlloc);
+  runRandomOps(aMap, 20000, 300);
+}
+
+TEST(NCollection_IndexedDataMapTest, Add_ManyEntries_ReferencesStayValid)
+{
+  NCollection_IndexedDataMap<int, TCollection_AsciiString> aMap;
+  aMap.Add(1, TCollection_AsciiString("first"));
+  const int*                     aKeyPtr   = &aMap.FindKey(1);
+  const TCollection_AsciiString* anItemPtr = &aMap.FindFromIndex(1);
+
+  for (int aKey = 2; aKey <= 50000; ++aKey)
+  {
+    aMap.Add(aKey, TCollection_AsciiString(aKey));
+  }
+
+  EXPECT_EQ(&aMap.FindKey(1), aKeyPtr);
+  EXPECT_EQ(&aMap.FindFromIndex(1), anItemPtr);
+  EXPECT_TRUE(anItemPtr->IsEqual("first"));
+  ASSERT_EQ(aMap.Extent(), 50000);
+  EXPECT_TRUE(aMap.FindFromKey(50000).IsEqual("50000"));
+}
+
+TEST(NCollection_IndexedDataMapTest, NestedMapItem_RemoveAndSwap_KeepItems)
+{
+  NCollection_IndexedDataMap<int, NCollection_IndexedDataMap<int, int>> aMap;
+  for (int aKey = 1; aKey <= 20; ++aKey)
+  {
+    NCollection_IndexedDataMap<int, int> anInner;
+    for (int i = 0; i < aKey; ++i)
+    {
+      anInner.Add(i, aKey * 100 + i);
+    }
+    aMap.Add(aKey, std::move(anInner));
+  }
+
+  aMap.Swap(1, 20);
+  aMap.RemoveFromIndex(2);
+
+  ASSERT_EQ(aMap.Extent(), 19);
+  EXPECT_EQ(aMap.FindKey(1), 20);
+  EXPECT_EQ(aMap.FindFromIndex(1).Extent(), 20);
+  EXPECT_EQ(aMap.FindFromIndex(1).FindFromKey(19), 2019);
+  EXPECT_EQ(aMap.FindKey(2), 1);
+  EXPECT_EQ(aMap.FindFromKey(1).Extent(), 1);
+  EXPECT_FALSE(aMap.Contains(2));
+  EXPECT_EQ(aMap.FindFromKey(7).FindFromKey(6), 706);
+}
+
+TEST(NCollection_IndexedDataMapTest, Clear_KeepMemory_MapIsReusable)
+{
+  NCollection_IndexedDataMap<int, TCollection_AsciiString> aMap;
+  for (int aRound = 0; aRound < 3; ++aRound)
+  {
+    for (int aKey = 0; aKey < 3000; ++aKey)
+    {
+      EXPECT_EQ(aMap.Add(aKey + aRound, TCollection_AsciiString(aKey)), aKey + 1);
+    }
+    EXPECT_TRUE(aMap.FindFromKey(2999 + aRound).IsEqual("2999"));
+    aMap.Clear(false);
+    EXPECT_TRUE(aMap.IsEmpty());
+    EXPECT_FALSE(aMap.Contains(aRound));
+  }
 }

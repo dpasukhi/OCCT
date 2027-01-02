@@ -11,12 +11,15 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include <NCollection_IncAllocator.hxx>
 #include <NCollection_IndexedMap.hxx>
+#include <NCollection_LinearVector.hxx>
 #include <TCollection_AsciiString.hxx>
 
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <random>
+#include <utility>
 #include <vector>
 
 // Basic test type for the IndexedMap
@@ -857,4 +860,256 @@ TEST(NCollection_IndexedMapTest, IndexedItemsIteratorEquality)
   auto anIt3 = aView.begin();
   ++anIt3;
   EXPECT_EQ(anIt2, anIt3);
+}
+
+namespace
+{
+// Hasher that puts all keys in one chain, to test chain updates.
+struct OneBucketHasher
+{
+  size_t operator()(const int) const noexcept;
+  bool   operator()(const int theKey1, const int theKey2) const noexcept;
+};
+
+//==================================================================================================
+
+size_t OneBucketHasher::operator()(const int) const noexcept
+{
+  return 7;
+}
+
+//==================================================================================================
+
+bool OneBucketHasher::operator()(const int theKey1, const int theKey2) const noexcept
+{
+  return theKey1 == theKey2;
+}
+
+// Checks map content against keys listed in index order.
+template <class TheMap>
+void expectKeys(const TheMap& theMap, const NCollection_LinearVector<int>& theKeys)
+{
+  ASSERT_EQ(theMap.Size(), theKeys.Size());
+  for (size_t anIdx = 1; anIdx <= theKeys.Size(); ++anIdx)
+  {
+    EXPECT_EQ(theMap.FindKey(anIdx), theKeys[anIdx - 1]);
+    EXPECT_EQ(theMap.FindIndex(theKeys[anIdx - 1]), static_cast<int>(anIdx));
+  }
+}
+
+// Applies random Add, RemoveKey, RemoveLast and Swap to a map and to a list of keys.
+template <class TheMap>
+void runRandomOps(TheMap& theMap, const int theNbSteps, const int theKeyRange)
+{
+  std::mt19937                  aGen(20240607);
+  NCollection_LinearVector<int> aKeys;
+  for (int aStep = 0; aStep < theNbSteps; ++aStep)
+  {
+    const int    aKey  = static_cast<int>(aGen() % static_cast<unsigned>(theKeyRange));
+    const int    anOp  = static_cast<int>(aGen() % 10);
+    const size_t aSize = aKeys.Size();
+    size_t       aPos  = aSize;
+    for (size_t i = 0; i < aSize; ++i)
+    {
+      if (aKeys[i] == aKey)
+      {
+        aPos = i;
+        break;
+      }
+    }
+    if (anOp < 5)
+    {
+      const int anIndex = theMap.Add(aKey);
+      if (aPos == aSize)
+      {
+        aKeys.Append(aKey);
+      }
+      ASSERT_EQ(anIndex, static_cast<int>(aPos + 1));
+    }
+    else if (anOp < 8)
+    {
+      ASSERT_EQ(theMap.RemoveKey(aKey), aPos != aSize);
+      if (aPos != aSize)
+      {
+        aKeys[aPos] = aKeys[aSize - 1];
+        aKeys.EraseLast();
+      }
+    }
+    else if (anOp == 8 && aSize != 0)
+    {
+      theMap.RemoveLast();
+      aKeys.EraseLast();
+    }
+    else if (aSize >= 2)
+    {
+      const size_t anIdx1 = 1 + aGen() % aSize;
+      const size_t anIdx2 = 1 + aGen() % aSize;
+      theMap.Swap(anIdx1, anIdx2);
+      std::swap(aKeys[anIdx1 - 1], aKeys[anIdx2 - 1]);
+    }
+    ASSERT_EQ(theMap.Size(), aKeys.Size());
+  }
+  expectKeys(theMap, aKeys);
+}
+} // namespace
+
+TEST(NCollection_IndexedMapTest, RandomOps_DefaultHasher_MatchesKeyList)
+{
+  NCollection_IndexedMap<int> aMap;
+  runRandomOps(aMap, 20000, 300);
+}
+
+TEST(NCollection_IndexedMapTest, RandomOps_OneChain_MatchesKeyList)
+{
+  NCollection_IndexedMap<int, OneBucketHasher> aMap;
+  runRandomOps(aMap, 5000, 40);
+}
+
+TEST(NCollection_IndexedMapTest, RandomOps_IncAllocator_MatchesKeyList)
+{
+  occ::handle<NCollection_IncAllocator> anAlloc = new NCollection_IncAllocator();
+  NCollection_IndexedMap<int>           aMap(1, anAlloc);
+  runRandomOps(aMap, 20000, 300);
+}
+
+TEST(NCollection_IndexedMapTest, Swap_NeighboursInOneChain_KeepsBothKeys)
+{
+  NCollection_IndexedMap<int, OneBucketHasher> aMap;
+  for (int aKey = 10; aKey <= 50; aKey += 10)
+  {
+    aMap.Add(aKey);
+  }
+
+  // Keys 20 and 30 follow each other in one chain, in both directions.
+  aMap.Swap(2, 3);
+  aMap.Swap(5, 4);
+
+  EXPECT_EQ(aMap.FindKey(2), 30);
+  EXPECT_EQ(aMap.FindKey(3), 20);
+  EXPECT_EQ(aMap.FindKey(4), 50);
+  EXPECT_EQ(aMap.FindKey(5), 40);
+  for (int anIdx = 1; anIdx <= 5; ++anIdx)
+  {
+    EXPECT_EQ(aMap.FindIndex(aMap.FindKey(anIdx)), anIdx);
+  }
+}
+
+TEST(NCollection_IndexedMapTest, Add_ManyKeys_ReferencesStayValid)
+{
+  NCollection_IndexedMap<TCollection_AsciiString> aMap;
+  const TCollection_AsciiString&                  aFirst = aMap.Added(TCollection_AsciiString(1));
+  const TCollection_AsciiString*                  aFirstPtr = &aFirst;
+
+  for (int aKey = 2; aKey <= 50000; ++aKey)
+  {
+    aMap.Add(TCollection_AsciiString(aKey));
+  }
+
+  EXPECT_EQ(&aMap.FindKey(1), aFirstPtr);
+  EXPECT_TRUE(aFirst.IsEqual("1"));
+  ASSERT_EQ(aMap.Extent(), 50000);
+  for (int aKey = 1; aKey <= 50000; aKey += 777)
+  {
+    EXPECT_EQ(aMap.FindIndex(TCollection_AsciiString(aKey)), aKey);
+  }
+}
+
+TEST(NCollection_IndexedMapTest, RemoveFromIndex_StringKeys_LastKeyTakesIndex)
+{
+  NCollection_IndexedMap<TCollection_AsciiString> aMap;
+  for (int aKey = 1; aKey <= 100; ++aKey)
+  {
+    aMap.Add(TCollection_AsciiString(aKey));
+  }
+
+  aMap.RemoveFromIndex(3);
+
+  ASSERT_EQ(aMap.Extent(), 99);
+  EXPECT_TRUE(aMap.FindKey(3).IsEqual("100"));
+  EXPECT_EQ(aMap.FindIndex(TCollection_AsciiString(100)), 3);
+  EXPECT_FALSE(aMap.Contains(TCollection_AsciiString(3)));
+  EXPECT_TRUE(aMap.FindKey(99).IsEqual("99"));
+}
+
+TEST(NCollection_IndexedMapTest, Clear_KeepMemory_MapIsReusable)
+{
+  NCollection_IndexedMap<int> aMap;
+  for (int aRound = 0; aRound < 3; ++aRound)
+  {
+    for (int aKey = 0; aKey < 5000; ++aKey)
+    {
+      EXPECT_EQ(aMap.Add(aKey + aRound), aKey + 1);
+    }
+    EXPECT_EQ(aMap.FindIndex(4999 + aRound), 5000);
+    aMap.Clear(false);
+    EXPECT_TRUE(aMap.IsEmpty());
+    EXPECT_FALSE(aMap.Contains(aRound));
+  }
+}
+
+TEST(NCollection_IndexedMapTest, MoveAndExchange_KeepContent)
+{
+  NCollection_IndexedMap<int> aMap1;
+  NCollection_IndexedMap<int> aMap2;
+  for (int aKey = 0; aKey < 100; ++aKey)
+  {
+    aMap1.Add(aKey);
+  }
+  aMap2.Add(-1);
+
+  aMap1.Exchange(aMap2);
+  NCollection_IndexedMap<int> aMap3(std::move(aMap2));
+
+  ASSERT_EQ(aMap1.Extent(), 1);
+  EXPECT_EQ(aMap1.FindKey(1), -1);
+  ASSERT_EQ(aMap3.Extent(), 100);
+  EXPECT_EQ(aMap3.FindIndex(99), 100);
+  aMap3.Add(100);
+  EXPECT_EQ(aMap3.FindKey(101), 100);
+}
+
+TEST(NCollection_IndexedMapTest, Add_ManyKeys_BucketsFollowSize)
+{
+  NCollection_IndexedMap<int> aMap;
+  for (int i = 0; i < 1000; ++i)
+  {
+    aMap.Add(i);
+    ASSERT_GE(aMap.NbBuckets(), aMap.Extent());
+  }
+  EXPECT_LE(aMap.NbBuckets(), 2 * aMap.Extent() + 8);
+}
+
+TEST(NCollection_IndexedMapTest, Clear_BeforeAllocatorReset_KeepsNoAllocatorMemory)
+{
+  occ::handle<NCollection_IncAllocator> anAlloc = new NCollection_IncAllocator();
+  NCollection_IndexedMap<int>           aMap1(1, anAlloc);
+  NCollection_IndexedMap<int>           aMap2(1, anAlloc);
+  for (int aPass = 0; aPass < 3; ++aPass)
+  {
+    aMap1.Clear();
+    aMap2.Clear();
+    anAlloc->Reset(false);
+    // Second map grows with each pass, so it gets memory that first map used in previous pass.
+    const int aNb2 = 500 * (aPass + 1);
+    for (int i = 1; i <= aNb2; ++i)
+    {
+      aMap2.Add(1000 + i);
+    }
+    for (int i = 1; i <= 500; ++i)
+    {
+      aMap1.Add(i);
+    }
+    ASSERT_EQ(aMap1.Extent(), 500);
+    ASSERT_EQ(aMap2.Extent(), aNb2);
+    for (int i = 1; i <= 500; ++i)
+    {
+      ASSERT_EQ(aMap1.FindKey(i), i);
+      ASSERT_EQ(aMap1.FindIndex(i), i);
+    }
+    for (int i = 1; i <= aNb2; ++i)
+    {
+      ASSERT_EQ(aMap2.FindKey(i), 1000 + i);
+      ASSERT_EQ(aMap2.FindIndex(1000 + i), i);
+    }
+  }
 }

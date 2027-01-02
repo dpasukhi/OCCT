@@ -131,14 +131,6 @@ public:
     //! Next2
     DoubleMapNode*& Next2() noexcept { return myNext2; }
 
-    //! Static deleter to be passed to BaseList
-    static void delNode(NCollection_ListNode*                   theNode,
-                        occ::handle<NCollection_BaseAllocator>& theAl) noexcept
-    {
-      ((DoubleMapNode*)theNode)->~DoubleMapNode();
-      theAl->Free(theNode);
-    }
-
   private:
     TheKey1Type    myKey1;
     DoubleMapNode* myNext2;
@@ -289,7 +281,7 @@ public:
     int anExt = theOther.Extent();
     if (anExt)
     {
-      ReSize(anExt - 1);
+      ReSize(anExt);
       Iterator anIter(theOther);
       for (; anIter.More(); anIter.Next())
       {
@@ -297,8 +289,8 @@ public:
         TheKey2Type    aKey2 = anIter.Key2();
         const size_t   iK1   = hashCode1(aKey1, NbBuckets());
         const size_t   iK2   = hashCode2(aKey2, NbBuckets());
-        DoubleMapNode* pNode =
-          new (this->myAllocator) DoubleMapNode(aKey1, aKey2, myData1[iK1], myData2[iK2]);
+        DoubleMapNode* pNode = ::new (this->allocateNode(sizeof(DoubleMapNode)))
+          DoubleMapNode(aKey1, aKey2, myData1[iK1], myData2[iK2]);
         myData1[iK1] = pNode;
         myData2[iK2] = pNode;
         increment();
@@ -494,7 +486,7 @@ public:
           p2 = (DoubleMapNode*)p2->Next2();
         }
         p1->~DoubleMapNode();
-        this->myAllocator->Free(p1);
+        this->freeNode(p1);
         decrement();
         return true;
       }
@@ -541,7 +533,7 @@ public:
           p1 = (DoubleMapNode*)p1->Next();
         }
         p2->~DoubleMapNode();
-        this->myAllocator->Free(p2);
+        this->freeNode(p2);
         decrement();
         return true;
       }
@@ -641,7 +633,7 @@ public:
   //! buckets is not released and will be reused.
   void Clear(const bool doReleaseMemory = false)
   {
-    destroy(DoubleMapNode::delNode, doReleaseMemory);
+    this->clearNodes(doReleaseMemory, nodeDestructor());
   }
 
   //! Clear data and reset allocator
@@ -659,6 +651,18 @@ protected:
   bool isEqual1(const TheKey1Type& theKey1, const TheKey1Type& theKey2) const
   {
     return myHasher1(theKey1, theKey2);
+  }
+
+  //! Calls destructor of a node.
+  static void destroyNode(NCollection_ListNode* theNode)
+  {
+    static_cast<DoubleMapNode*>(theNode)->~DoubleMapNode();
+  }
+
+  //! Returns destructor of a node, null if nodes need none.
+  static constexpr NodeDestructor nodeDestructor() noexcept
+  {
+    return std::is_trivially_destructible<DoubleMapNode>::value ? nullptr : &destroyNode;
   }
 
   size_t hashCode1(const TheKey1Type& theKey, const size_t theUpperBound) const
@@ -726,7 +730,7 @@ protected:
   bool bindImpl(K1&& theKey1, K2&& theKey2, std::bool_constant<IsTry>)
   {
     if (resizable())
-      ReSize(Extent());
+      ReSize(Extent() + 1);
     DoubleMapNode* aNode;
     size_t         iK1, iK2;
     if (lookup1(theKey1, aNode, iK1))
@@ -743,12 +747,13 @@ protected:
       else
         throw Standard_MultiplyDefined("NCollection_DoubleMap:Bind");
     }
-    DoubleMapNode* pNode = new (this->myAllocator) DoubleMapNode(std::forward<K1>(theKey1),
-                                                                 std::forward<K2>(theKey2),
-                                                                 myData1[iK1],
-                                                                 myData2[iK2]);
-    myData1[iK1]         = pNode;
-    myData2[iK2]         = pNode;
+    DoubleMapNode* pNode =
+      ::new (this->allocateNode(sizeof(DoubleMapNode))) DoubleMapNode(std::forward<K1>(theKey1),
+                                                                      std::forward<K2>(theKey2),
+                                                                      myData1[iK1],
+                                                                      myData2[iK2]);
+    myData1[iK1] = pNode;
+    myData2[iK2] = pNode;
     increment();
     return true;
   }
